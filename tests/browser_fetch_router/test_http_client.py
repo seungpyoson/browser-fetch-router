@@ -458,6 +458,97 @@ def test_cross_host_redirect_strips_authorization():
     assert b"Authorization:" not in captured["sends"][1]
 
 
+def _redirect_chain_requests(
+    start_url: str,
+    locations: list[str],
+    *,
+    loopback_ok: bool = False,
+) -> list[bytes]:
+    sockets: list[_FakeSocket] = []
+    hop = {"index": 0}
+
+    def fake_resolver(host):
+        return [
+            ResolvedTarget(
+                hostname=host,
+                ip="93.184.216.34",
+                family="AF_INET",
+            )
+        ]
+
+    def fake_connector(*_args, **_kwargs):
+        index = hop["index"]
+        hop["index"] += 1
+        if index < len(locations):
+            response = (
+                b"HTTP/1.1 302 Found\r\n"
+                + f"Location: {locations[index]}\r\n".encode()
+                + b"Content-Length: 0\r\n\r\n"
+            )
+        else:
+            response = _ok_response()
+        socket = _FakeSocket(response)
+        sockets.append(socket)
+        return socket
+
+    client = SafeHttpClient(
+        resolver=fake_resolver,
+        connector=fake_connector,
+        loopback_ok=loopback_ok,
+    )
+    client.get_text(
+        start_url,
+        extra_headers={
+            "Authorization": "Bearer synthetic-secret",
+            "Cookie": "session=synthetic",
+        },
+    )
+    return [b"".join(socket.sent) for socket in sockets]
+
+
+def test_same_host_https_to_http_redirect_strips_sensitive_headers(monkeypatch):
+    monkeypatch.setenv("BFR_ALLOW_HTTPS_DOWNGRADE", "true")
+
+    requests = _redirect_chain_requests(
+        "https://a.example/start",
+        ["http://a.example/next"],
+    )
+
+    assert b"Authorization:" in requests[0]
+    assert b"Cookie:" in requests[0]
+    assert b"Authorization:" not in requests[1]
+    assert b"Cookie:" not in requests[1]
+
+
+def test_same_host_port_change_strips_sensitive_headers():
+    requests = _redirect_chain_requests(
+        "https://a.example:8443/start",
+        ["https://a.example:443/next"],
+        loopback_ok=True,
+    )
+
+    assert b"Authorization:" in requests[0]
+    assert b"Cookie:" in requests[0]
+    assert b"Authorization:" not in requests[1]
+    assert b"Cookie:" not in requests[1]
+
+
+def test_sensitive_headers_are_not_restored_on_a_to_b_to_a_redirect():
+    requests = _redirect_chain_requests(
+        "https://a.example/start",
+        [
+            "https://b.example/middle",
+            "https://a.example/return",
+        ],
+    )
+
+    assert b"Authorization:" in requests[0]
+    assert b"Cookie:" in requests[0]
+    for request in requests[1:]:
+        assert b"Authorization:" not in request
+        assert b"Cookie:" not in request
+
+
 def test_307_redirect_preserves_method_and_body():
     """RFC 7231: 307/308 must preserve method and body."""
     captured: dict[str, list[bytes]] = {"sends": []}
