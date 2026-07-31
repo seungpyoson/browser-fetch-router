@@ -22,7 +22,7 @@
 - Automated tests must make no authenticated Jina request and no paid Parallel request.
 - Preserve unrelated user changes in both worktrees. Before each commit, inspect `git status --short` and stage only the files named by that task.
 - Follow red-green-refactor for every production change. If a claimed RED test passes, stop and correct the test before implementing.
-- Run router tests from `/Users/spson/Projects/Claude/browser-fetch-router` and registry tests from `/Users/spson/Projects/Claude/agent-config`.
+- Run router tests from the router repository root and registry tests from the sibling `../agent-config` repository.
 - Roll out the default-anonymous router capability before refreshing the runtime registry.
 
 ## File Map
@@ -1117,9 +1117,9 @@ git commit -m "Document explicit Jina authentication"
 
 **State changes outside the repositories:**
 
-- Source: `/Users/spson/Projects/Claude/agent-config/lib/key_registry.sh`
-- Runtime mirror: `/Users/spson/.claude/lib/key_registry.sh`
-- Generated owner-only cache: `/Users/spson/.cache/op/env.json`
+- Source: `../agent-config/lib/key_registry.sh`
+- Runtime mirror: `${HOME}/.claude/lib/key_registry.sh`
+- Generated owner-only cache: `${HOME}/.cache/op/env.json`
 
 **Safety rule:** do not print, inspect, hash, measure, or serialize the credential. Stop if the runtime mirror contains unrelated manual drift.
 
@@ -1141,8 +1141,8 @@ Run:
 
 ```bash
 diff -u \
-  /Users/spson/.claude/lib/key_registry.sh \
-  /Users/spson/Projects/Claude/agent-config/lib/key_registry.sh
+  "${HOME}/.claude/lib/key_registry.sh" \
+  ../agent-config/lib/key_registry.sh
 ```
 
 If differences are limited to the tested repository source, synchronize the
@@ -1150,8 +1150,8 @@ complete canonical file with owner-only permissions:
 
 ```bash
 install -m 600 \
-  /Users/spson/Projects/Claude/agent-config/lib/key_registry.sh \
-  /Users/spson/.claude/lib/key_registry.sh
+  ../agent-config/lib/key_registry.sh \
+  "${HOME}/.claude/lib/key_registry.sh"
 ```
 
 If unrelated runtime changes exist, stop and reconcile them instead of
