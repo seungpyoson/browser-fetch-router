@@ -29,6 +29,8 @@ Each agent invocation should set:
 Then call the shared CLI:
 
 ```bash
+browser-fetch-router read-web <url> --json
+browser-fetch-router read-web <url> --allow-jina-auth --json
 browser-fetch-router read-web https://example.com --json
 browser-fetch-router read-user-tabs list --json
 browser-fetch-router interactive-browser "open example.com and summarize visible text" --json
@@ -36,15 +38,21 @@ browser-fetch-router interactive-browser "open example.com and summarize visible
 
 ### read-web Provider Credential
 
-Generic public pages use Jina Reader. When `JINA_API_KEY` is absent, the router
-uses Jina's anonymous Reader access. When the key is present, the router sends
-it automatically for higher authenticated limits; those requests consume the
-Jina account's free or prepaid token balance.
+Generic public pages use Jina Reader. The default is anonymous: ambient
+`JINA_API_KEY` presence alone never authorizes use, and the anonymous path does
+not read or validate it. Retry an anonymous `jina_auth_required` result with
+`--allow-jina-auth` when authenticated Reader access is intended.
 
-`JINA_API_KEY` does not require `--allow-paid`. That flag continues to control
-only the paid Parallel Extract fallback. `browser-fetch-router doctor --json`
-reports whether Jina is anonymous, authenticated, or locally malformed without
-printing or validating the key over the network.
+Authenticated Jina may consume free or prepaid account tokens.
+`--allow-paid` controls only a new Parallel fallback; it never authorizes Jina
+authentication. An adapter must not read or embed the credential. Credential
+retrieval, validation, request construction, caching, and rate limiting stay in
+the shared CLI.
+
+`browser-fetch-router doctor --json` reports only the local state
+`missing`, `malformed`, or `configured`, plus that authenticated opt-in is
+required. It does not make a Reader request or claim that the remote service
+accepted the credential.
 
 ### read-user-tabs CDP Setup
 
@@ -102,15 +110,19 @@ The supported/default agent matrix, Pi migration note, Kimi inheritance caveat,
 environment override behavior, and `--adapter-path` rules are documented in
 [`docs/browser-fetch-router-install-agent-contract.md`](docs/browser-fetch-router-install-agent-contract.md).
 
-To prove the real global command is not stale, run:
+To prove an external global command is not stale, capture its path before
+activating or prepending the reviewed candidate environment. Then run the
+candidate verifier against that absolute target:
 
 ```bash
-browser-fetch-router doctor --global-install --json
+external_bfr_shim="$(command -v browser-fetch-router)"
+python3 -m browser_fetch_router doctor --global-install --global-shim "$external_bfr_shim" --json
 ```
 
-The verifier reports the resolved shim path, symlink target when present,
-schema defaults, and doctor health. If the global command does not match this
-package's expected schema contract it returns `stale_global_install` with a
+The verifier reports candidate and target identities, package roots, schema
+defaults, the target's `read-web --help` capability, and doctor health. It
+rejects self-verification. If the external command does not match this
+package's expected contract it returns `stale_global_install` with a
 `pipx reinstall --force .` reinstall instruction.
 
 ## Tests

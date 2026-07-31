@@ -239,10 +239,16 @@ Use the shared `browser-fetch-router` CLI for web content access.
 
 - Set `BFR_AGENT={agent}` and a UUID `BFR_SESSION_ID` for every agent task/run before invoking the CLI.
 - Public URL: `browser-fetch-router read-web <url> --json`
+- Authenticated Jina: `browser-fetch-router read-web <url> --allow-jina-auth --json`
 - User tab list: `browser-fetch-router read-user-tabs list --json`
 - User tab read: `browser-fetch-router read-user-tabs read active --json`
 - Interactive browser task: `browser-fetch-router interactive-browser "<task>" --json`
 - Do not reimplement provider selection, approvals, cache, cost controls, or cleanup in this adapter.
+
+The default is anonymous, even when an ambient `JINA_API_KEY` exists.
+Authenticated Jina may consume free or prepaid account tokens.
+`--allow-paid` controls only a new Parallel fallback.
+This adapter must not read or embed the credential; the shared CLI owns provider policy and credential use.
 
 Adapter agent: {agent}
 """

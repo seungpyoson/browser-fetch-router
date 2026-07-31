@@ -5,6 +5,13 @@ the shared CLI provider router. Agent adapters must call this CLI and must not
 duplicate provider routing, quality gates, paid fallback policy, cache, or
 credential handling.
 
+The two Jina invocation modes are:
+
+```text
+browser-fetch-router read-web <url> --json
+browser-fetch-router read-web <url> --allow-jina-auth --json
+```
+
 ## Public Page Quality
 
 `read-web` returns `status: ok` when the provider returns usable public page
@@ -47,21 +54,45 @@ Browser-required statuses must point to `interactive-browser` through
 
 ## Jina Reader Authentication
 
-Jina Reader remains available anonymously when `JINA_API_KEY` is absent. When
-the variable contains a header-safe value, the Jina adapter automatically sends
-it as a Bearer credential. Authenticated Reader calls consume the Jina
-account's free or prepaid token balance; they do not require `--allow-paid`.
+The default is anonymous, whether or not `JINA_API_KEY` exists in the ambient
+environment. Without `--allow-jina-auth`, the router does not retrieve,
+validate, or send the value. An anonymous 401 returns
+`auth_required / jina_auth_required`, `next_path: read-web`, and the retry flag
+`--allow-jina-auth`.
 
-The adapter fails before making a request when the variable is empty or
-malformed. Jina HTTP responses have explicit classifications:
+Authenticated Jina may consume free or prepaid account tokens. The opt-in is
+per invocation. `--allow-paid` controls only a new Parallel fallback; it never
+authorizes Jina authentication. An adapter must not read or embed the
+credential. The shared routing boundary owns consent, and only the Jina
+provider boundary receives validated credential material for request
+construction.
 
-- 401 and 403 return `quota_or_key_missing` with `jina_auth_failed`;
-- 429 returns `rate_limited` with `jina_rate_limited`;
-- other provider errors return `provider_unavailable`.
+Local validation requires the `jina_` prefix, a total length in the
+forward-compatible 20–256 range, and RFC 6750 Bearer-token syntax. Current
+provider response prose mentions a 65-character shape, but the router does not
+treat that response prose as a durable key-format contract.
 
-`doctor --json` reports only the local Jina credential state
-(`anonymous`, `authenticated`, or `malformed`). It does not make a Reader
-request, expose credential metadata, or claim that the remote key is valid.
+An opted-in request fails locally before network or limiter consumption when
+the credential is missing or malformed. Jina HTTP outcomes remain distinct:
+
+- anonymous 401: `auth_required / jina_auth_required`;
+- authenticated 401: `quota_or_key_missing / jina_auth_failed`;
+- 403: `quota_or_key_missing / jina_access_or_quota_denied`, without claiming
+  whether access policy, balance, or resource limits caused it;
+- upstream 429: `rate_limited / jina_rate_limited`;
+- local burst guard: `rate_limited / jina_local_rate_limited`;
+- other provider errors: `provider_unavailable`.
+
+Jina-produced anonymous and authenticated results use separate versioned cache
+namespaces, and both miss legacy mode-blind entries. Successful Parallel
+fallback results use one shared namespace. A cached Parallel result may be
+reused without `--allow-paid` because no new paid request occurs; a new
+Parallel request still requires that flag.
+
+`doctor --json` reports only local Jina state (`missing`, `malformed`, or
+`configured`) and `authenticated_opt_in_required: true`. It does not make a
+Reader request, expose credential metadata, or claim that the remote
+credential works.
 
 ## Paid Fallback
 

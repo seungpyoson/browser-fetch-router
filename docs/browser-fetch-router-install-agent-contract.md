@@ -21,6 +21,21 @@ All roots resolve to:
 <root>/skills/browser-fetch-router/SKILL.md
 ```
 
+## Shared Jina Authentication Contract
+
+Every generated or packaged adapter documents the same shared commands:
+
+```text
+browser-fetch-router read-web <url> --json
+browser-fetch-router read-web <url> --allow-jina-auth --json
+```
+
+The default is anonymous, even when an ambient `JINA_API_KEY` exists.
+Authenticated Jina may consume free or prepaid account tokens.
+`--allow-paid` controls only a new Parallel fallback. An adapter must not read
+or embed the credential; all provider policy and credential use stay in the
+shared CLI.
+
 ## Result Semantics
 
 - `ok`: adapter was written and post-install verification passed.
@@ -76,17 +91,18 @@ Before marking install-agent changes ready:
 python3 -m pytest tests/browser_fetch_router/test_install_agent.py
 python3 -m pytest tests/browser_fetch_router
 git diff --check
-browser-fetch-router doctor --global-install --json
+browser-fetch-router doctor --global-install --global-shim /absolute/path/to/browser-fetch-router --json
 ```
 
 Package installability must be checked from outside the repository with
 `pip install .` against the checkout path, followed by
 `browser-fetch-router --help`.
 
-The global install verifier reports the resolved shim path, symlink target when
-present, schema defaults, and doctor health. If the real global command does
-not match the reviewed package contract, it returns `stale_global_install` with
-a `pipx reinstall --force .` reinstall instruction before adapter smoke results
+The candidate global install verifier reports its own identity, the explicitly
+targeted external shim identity, both package roots, schema defaults, and
+doctor health. It rejects self-verification. If the external command does not
+match the reviewed package contract, it returns `stale_global_install` with a
+`pipx reinstall --force .` reinstall instruction before adapter smoke results
 are trusted.
 
 Contributor runs should leave generated virtualenvs, caches, bytecode, and
