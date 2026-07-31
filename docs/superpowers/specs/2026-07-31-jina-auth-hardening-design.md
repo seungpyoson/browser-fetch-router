@@ -2,7 +2,7 @@
 
 **Date:** 2026-07-31
 
-**Status:** Design approved; written spec pending review
+**Status:** Approved
 
 **Issue:** [#67 — Jina route fails with HTTP 401](https://github.com/seungpyoson/browser-fetch-router/issues/67)
 
@@ -53,6 +53,11 @@ The 1Password item shown by the user is in the `Development` vault, is named
 `jina-api`, and uses the field label `api-key`. The registry reference must use
 that literal hyphenated field label. Existing `access-key` and `secret-key`
 entries demonstrate that this is supported.
+
+The registry requires callers to supply a vault explicitly. The loader's
+registry adapter supplies `Development` by default, making the effective
+reference `op://Development/jina-api/api-key`. Keeping the variable matches
+existing entries and preserves the supported vault override.
 
 `load_env.py` requires no provider-specific code. It:
 
