@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 from typing import Literal
 
 ProviderCredentialState = Literal["missing", "malformed", "configured"]
@@ -58,6 +59,30 @@ SAFE_BASE_ENV_KEYS = frozenset({
 # signal.
 _WARNED_MALFORMED_CREDS: set[str] = set()
 
+_BEARER_TOKEN_RE = re.compile(r"[A-Za-z0-9._~+/-]+=*\Z")
+
+
+def _valid_jina_api_key(value: str) -> bool:
+    # Jina's current error prose mentions a 65-character shape, but that is
+    # not treated as a durable client-side contract.
+    return (
+        20 <= len(value) <= 256
+        and value.startswith("jina_")
+        and _BEARER_TOKEN_RE.fullmatch(value) is not None
+    )
+
+
+_PROVIDER_CREDENTIAL_VALIDATORS = {
+    "JINA_API_KEY": _valid_jina_api_key,
+}
+
+
+def validate_provider_credential(env_var: str, value: str) -> bool:
+    if not value or not value.isascii() or not value.isprintable():
+        return False
+    validator = _PROVIDER_CREDENTIAL_VALIDATORS.get(env_var)
+    return validator(value) if validator is not None else True
+
 
 def _provider_credential_value_and_state(
     env_var: str,
@@ -65,7 +90,7 @@ def _provider_credential_value_and_state(
     if env_var not in os.environ:
         return None, "missing"
     value = os.environ[env_var]
-    if not value or not value.isascii() or not value.isprintable():
+    if not validate_provider_credential(env_var, value):
         return None, "malformed"
     return value, "configured"
 
@@ -101,8 +126,8 @@ def provider_credential(env_var: str) -> str | None:
             import sys
 
             sys.stderr.write(
-                f"[bfr] warning: {env_var} is empty or contains non-ASCII or "
-                f"non-printable bytes; treating as unset\n"
+                f"[bfr] warning: {env_var} is empty or malformed; "
+                "treating as unset\n"
             )
             _WARNED_MALFORMED_CREDS.add(env_var)
         return None
