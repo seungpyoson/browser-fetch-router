@@ -284,6 +284,14 @@ def build_parser() -> argparse.ArgumentParser:
     read_web.add_argument("--json", action="store_true")
     read_web.add_argument("--no-cache", action="store_true")
     read_web.add_argument(
+        "--allow-jina-auth",
+        action="store_true",
+        help=(
+            "Allow this invocation to use Jina authentication, which may "
+            "consume free or prepaid account tokens"
+        ),
+    )
+    read_web.add_argument(
         "--allow-paid",
         action="store_true",
         help="Allow paid Parallel fallback when the free/public route is insufficient",
@@ -470,6 +478,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             url=args.url,
             handler=lambda: read_web(
                 args.url,
+                allow_jina_auth=args.allow_jina_auth,
                 allow_paid=args.allow_paid,
                 no_cache=args.no_cache,
                 strict_side_effects=args.strict_side_effects,

@@ -391,7 +391,9 @@ def test_read_web_paid_fallback_uses_parallel_extract_v1_response(monkeypatch, t
         "https://example.com/article",
         allow_paid=True,
         no_cache=True,
-        http_client=client,
+        http_client_factory=lambda provider: (
+            client if provider == "parallel" else object()
+        ),
     )
 
     assert payload["status"] == "ok"
@@ -419,10 +421,6 @@ def test_read_web_paid_fallback_uses_parallel_specific_default_timeout(monkeypat
         },
     )
 
-    class _DefaultPrimaryClient:
-        def request(self, *_args, **_kwargs) -> _Response:
-            raise AssertionError("generic primary client must not run paid fallback")
-
     captured: dict[str, float] = {}
 
     class _ParallelTimeoutClient:
@@ -447,7 +445,6 @@ def test_read_web_paid_fallback_uses_parallel_specific_default_timeout(monkeypat
                 ),
             )
 
-    monkeypatch.setattr(module, "SafeHttpClient", _DefaultPrimaryClient)
     monkeypatch.setattr(parallel, "SafeHttpClient", _ParallelTimeoutClient)
 
     payload = module.read_web(

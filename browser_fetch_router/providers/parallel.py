@@ -29,7 +29,12 @@ def require_key() -> str | None:
     return provider_credential("PARALLEL_API_KEY")
 
 
-def fetch(url: str, ctx: dict[str, Any]) -> dict[str, Any]:
+def fetch(
+    url: str,
+    ctx: dict[str, Any],
+    *,
+    http_client: object | None = None,
+) -> dict[str, Any]:
     """Live Parallel Extract POST. Cost reservation/release is handled by the
     caller (read_web orchestration), since reservation requires a session_id
     and route policy that this adapter does not own.
@@ -51,7 +56,7 @@ def fetch(url: str, ctx: dict[str, Any]) -> dict[str, Any]:
             url=url,
             error={"code": "parallel_key_missing"},
         )
-    client: SafeHttpClient = ctx.get("http_client") or SafeHttpClient(
+    client = http_client or ctx.get("http_client") or SafeHttpClient(
         timeout=PARALLEL_TIMEOUT_SECONDS
     )
     headers = {

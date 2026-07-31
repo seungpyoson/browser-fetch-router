@@ -103,9 +103,21 @@ def test_read_web_help_and_schema_document_public_and_paid_paths():
     assert "public web" in result.stdout
     assert "Parallel" in result.stdout
     assert "--allow-paid" in result.stdout
+    assert "--allow-jina-auth" in result.stdout
     read_web_schema = schema_payload()["output_schema"]["commandFlags"]["read-web"]
     assert "public web" in read_web_schema["description"]
     assert "Parallel" in read_web_schema["properties"]["--allow-paid"]["description"]
+    assert (
+        read_web_schema["properties"]["--allow-jina-auth"]["default"] is False
+    )
+    assert (
+        "free or prepaid"
+        in read_web_schema["properties"]["--allow-jina-auth"]["description"]
+    )
+    assert (
+        "Parallel"
+        in read_web_schema["properties"]["--allow-paid"]["description"]
+    )
 
 
 def test_read_user_tabs_help_and_schema_include_cdp_setup_guidance():

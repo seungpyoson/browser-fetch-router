@@ -2,12 +2,17 @@ from __future__ import annotations
 
 import copy
 import sys
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from browser_fetch_router.cache import CacheStore, InflightLock, ROUTE_TTLS, cache_key
-from browser_fetch_router.http_client import SafeHttpClient, SideEffectPolicy
-from browser_fetch_router.paths import cache_dir
+from browser_fetch_router.cost import CostStoreUnavailable, TokenBucket
+from browser_fetch_router.env_allowlist import (
+    provider_credential,
+    provider_credential_state,
+)
+from browser_fetch_router.http_client import SideEffectPolicy
+from browser_fetch_router.paths import cache_dir, state_dir
 from browser_fetch_router.providers import fxtwitter as _fxtwitter
 from browser_fetch_router.providers import jina as _jina
 from browser_fetch_router.providers import parallel as _parallel
@@ -17,6 +22,10 @@ from browser_fetch_router.url_safety import normalize_and_validate_url
 
 X_HOSTS = {"x.com", "twitter.com", "www.x.com", "www.twitter.com", "mobile.twitter.com", "m.twitter.com"}
 REDDIT_HOSTS = {"reddit.com", "www.reddit.com", "old.reddit.com", "np.reddit.com"}
+
+JINA_ANONYMOUS_CACHE_NAMESPACE = "jina-reader:anonymous:v2"
+JINA_AUTHENTICATED_CACHE_NAMESPACE = "jina-reader:authenticated:v2"
+JINA_PARALLEL_CACHE_NAMESPACE = "jina-reader:parallel-fallback:v2"
 
 # Module-level fetch functions so tests can monkeypatch them.
 fetch_fxtwitter = _fxtwitter.fetch
@@ -37,6 +46,7 @@ def classify_route(url: str) -> str:
 def read_web(
     url: str,
     *,
+    allow_jina_auth: bool = False,
     allow_paid: bool = False,
     no_cache: bool = False,
     strict_side_effects: bool = False,
@@ -44,7 +54,8 @@ def read_web(
     max_chars: int = 50_000,
     session_id: str | None = None,
     invoking_agent: str | None = None,
-    http_client: SafeHttpClient | None = None,
+    http_client: object | None = None,
+    http_client_factory: Callable[[str], object] | None = None,
 ) -> dict[str, Any]:
     """Route a URL to its provider, apply quality + truncation, cache, audit.
 
@@ -64,91 +75,250 @@ def read_web(
     ctx: dict[str, Any] = {
         "session_id": session_id,
         "invoking_agent": invoking_agent,
+        "allow_jina_auth": allow_jina_auth,
         "allow_paid": allow_paid,
         "side_effect_policy": side_effect_policy,
-        "http_client": http_client or SafeHttpClient(),
-        "http_client_is_default": http_client is None,
     }
 
-    cache = CacheStore(cache_dir() / "web")
-    key = cache_key(route, normalized)
+    cache_root = cache_dir() / "web"
+    cache = None if no_cache else CacheStore(cache_root)
+    if route == "jina-reader":
+        mode_namespace = (
+            JINA_AUTHENTICATED_CACHE_NAMESPACE
+            if allow_jina_auth
+            else JINA_ANONYMOUS_CACHE_NAMESPACE
+        )
+        mode_key = cache_key(mode_namespace, normalized)
+        shared_key = cache_key(JINA_PARALLEL_CACHE_NAMESPACE, normalized)
+        lookup_keys = (mode_key, shared_key)
+    else:
+        mode_key = cache_key(route, normalized)
+        shared_key = None
+        lookup_keys = (mode_key,)
 
-    if not no_cache:
-        cached = cache.read(key)
+    if cache is not None:
+        cached = _read_first_cached(cache, lookup_keys)
         if cached is not None:
             return _finalize(
-                cached, normalized, route, max_chars,
-                cached_hit=True, session_id=session_id,
+                cached,
+                normalized,
+                route,
+                max_chars,
+                cached_hit=True,
+                session_id=session_id,
                 invoking_agent=invoking_agent,
             )
 
-    lock = InflightLock(cache_dir() / "web", key)
+    lock = InflightLock(cache_root, mode_key) if cache is not None else None
     try:
-        lock.acquire(timeout_seconds=5.0)
-        # Recheck cache after lock — another process may have populated it.
-        if not no_cache:
-            cached = cache.read(key)
+        if lock is not None:
+            lock.acquire(timeout_seconds=5.0)
+            cached = _read_first_cached(cache, lookup_keys)
             if cached is not None:
                 return _finalize(
-                    cached, normalized, route, max_chars,
-                    cached_hit=True, session_id=session_id,
+                    cached,
+                    normalized,
+                    route,
+                    max_chars,
+                    cached_hit=True,
+                    session_id=session_id,
                     invoking_agent=invoking_agent,
                 )
-        primary = _dispatch_primary(route, normalized, ctx)
-        result = _maybe_paid_fallback(primary, normalized, route, ctx)
-    finally:
-        lock.release()
 
-    payload = _shape_envelope(result, normalized, route)
-    # Cache the SHAPED envelope BEFORE truncation/session decoration so
-    # subsequent reads with a different `max_chars` truncate fresh and
-    # session_id/cached/invoking_agent are not stamped into the cache.
-    if payload.get("status") == "ok" and not no_cache:
-        # TTL must reflect the PROVIDER that produced the result, not the
-        # URL classification route. When jina-reader returns
-        # `insufficient_content` and `--allow-paid` triggers Parallel,
-        # the cached result is a paid Parallel response — caching it
-        # under the jina TTL (600 s) means we re-call paid Parallel 6×
-        # more often than its native 3600 s TTL would (round-6 r6-g05).
-        # Cache key stays keyed on classification route so subsequent
-        # reads for the same URL deduplicate; only the TTL adjusts.
-        provider_used = payload.get("provider")
-        ttl = ROUTE_TTLS.get(provider_used, ROUTE_TTLS.get(route, 300))
-        try:
-            cache.write(key, payload, ttl_seconds=ttl)
-        except OSError as exc:
-            # Cache writes are best-effort — a disk-full or
-            # cross-device-rename failure must NOT fail the request.
-            # But silent swallowing leaves operators blind to cache
-            # degradation, which causes duplicate paid-provider charges
-            # on the next request. Surface to stderr so an operator
-            # tailing logs sees the failure even when the JSON envelope
-            # on stdout reports success.
-            sys.stderr.write(
-                f"[bfr] warning: cache_write_failed route={route} key={key[:8]}…: "
-                f"{type(exc).__name__}: {exc}\n"
+        credential: str | None = None
+        primary_client: object | None = None
+        if route == "jina-reader" and allow_jina_auth:
+            credential_state = provider_credential_state("JINA_API_KEY")
+            if credential_state != "configured":
+                result = _jina_local_result(
+                    "quota_or_key_missing",
+                    code=(
+                        "jina_key_missing"
+                        if credential_state == "missing"
+                        else "jina_key_malformed"
+                    ),
+                    message=(
+                        "JINA_API_KEY is required for explicit Jina authentication"
+                        if credential_state == "missing"
+                        else "JINA_API_KEY is malformed"
+                    ),
+                )
+            else:
+                credential = provider_credential("JINA_API_KEY")
+                if credential is None:
+                    result = _jina_local_result(
+                        "quota_or_key_missing",
+                        code="jina_key_malformed",
+                        message="JINA_API_KEY is malformed",
+                    )
+                else:
+                    result = _consume_jina_bucket()
+        else:
+            result = None
+
+        if result is None:
+            primary_client = _resolve_provider_client(
+                route,
+                primary_route=route,
+                http_client=http_client,
+                http_client_factory=http_client_factory,
             )
-    return _finalize(
-        payload, normalized, route, max_chars,
-        cached_hit=False, session_id=session_id,
-        invoking_agent=invoking_agent,
+            primary = _dispatch_primary(
+                route,
+                normalized,
+                ctx,
+                credential=credential,
+                http_client=primary_client,
+            )
+            result = _maybe_paid_fallback(
+                primary,
+                normalized,
+                route,
+                ctx,
+                primary_client=primary_client,
+                http_client=http_client,
+                http_client_factory=http_client_factory,
+            )
+
+        payload = _shape_envelope(result, normalized, route)
+        if cache is not None and payload.get("status") == "ok":
+            write_key = (
+                shared_key
+                if route == "jina-reader" and payload.get("provider") == "parallel"
+                else mode_key
+            )
+            _write_cache(cache, write_key, payload, route=route)
+        return _finalize(
+            payload,
+            normalized,
+            route,
+            max_chars,
+            cached_hit=False,
+            session_id=session_id,
+            invoking_agent=invoking_agent,
+        )
+    finally:
+        if lock is not None:
+            lock.release()
+
+
+def _read_first_cached(
+    cache: CacheStore,
+    keys: tuple[str, ...],
+) -> dict[str, Any] | None:
+    for key in keys:
+        cached = cache.read(key)
+        if cached is not None:
+            return cached
+    return None
+
+
+def _write_cache(
+    cache: CacheStore,
+    key: str,
+    payload: dict[str, Any],
+    *,
+    route: str,
+) -> None:
+    provider_used = payload.get("provider")
+    ttl = ROUTE_TTLS.get(provider_used, ROUTE_TTLS.get(route, 300))
+    try:
+        cache.write(key, payload, ttl_seconds=ttl)
+    except OSError as exc:
+        sys.stderr.write(
+            f"[bfr] warning: cache_write_failed route={route} key={key[:8]}…: "
+            f"{type(exc).__name__}: {exc}\n"
+        )
+
+
+def _resolve_provider_client(
+    provider_id: str,
+    *,
+    primary_route: str,
+    http_client: object | None,
+    http_client_factory: Callable[[str], object] | None,
+) -> object | None:
+    if http_client_factory is not None:
+        return http_client_factory(provider_id)
+    if provider_id == primary_route:
+        return http_client
+    return None
+
+
+def _consume_jina_bucket() -> dict[str, Any] | None:
+    try:
+        bucket = TokenBucket(
+            state_dir() / "cost.db",
+            "jina-reader-auth",
+            capacity=20,
+            refill_seconds=60,
+        )
+        if bucket.consume():
+            return None
+        retry_after = bucket.retry_after_seconds()
+    except CostStoreUnavailable:
+        return _jina_local_result(
+            "tool_setup_failed",
+            code="jina_limiter_unavailable",
+            message="Authenticated Jina rate limiter is unavailable",
+        )
+    return _jina_local_result(
+        "rate_limited",
+        code="jina_local_rate_limited",
+        message="Authenticated Jina request is locally rate limited",
+        retry_after_seconds=retry_after,
     )
 
 
-def _dispatch_primary(route: str, url: str, ctx: dict[str, Any]) -> dict[str, Any]:
+def _jina_local_result(
+    status: str,
+    *,
+    code: str,
+    message: str,
+    retry_after_seconds: float | None = None,
+) -> dict[str, Any]:
+    error: dict[str, Any] = {"code": code, "message": message}
+    if retry_after_seconds is not None:
+        error["retry_after_seconds"] = retry_after_seconds
+    return {
+        "status": status,
+        "provider": "jina-reader",
+        "route": "jina-reader",
+        "evidence": {},
+        "error": error,
+    }
+
+
+def _dispatch_primary(
+    route: str,
+    url: str,
+    ctx: dict[str, Any],
+    *,
+    credential: str | None,
+    http_client: object | None,
+) -> dict[str, Any]:
     if route == "fxtwitter":
-        return fetch_fxtwitter(url, ctx)
+        return fetch_fxtwitter(url, ctx, http_client=http_client)
     if route == "reddit-json":
-        return fetch_reddit(url, ctx)
+        return fetch_reddit(url, ctx, http_client=http_client)
     return fetch_jina(
         url,
         ctx,
-        credential=None,
-        http_client=ctx.get("http_client"),
+        credential=credential,
+        http_client=http_client,
     )
 
 
-def _maybe_paid_fallback(primary: dict[str, Any], url: str, route: str, ctx: dict[str, Any]) -> dict[str, Any]:
+def _maybe_paid_fallback(
+    primary: dict[str, Any],
+    url: str,
+    route: str,
+    ctx: dict[str, Any],
+    *,
+    primary_client: object | None,
+    http_client: object | None,
+    http_client_factory: Callable[[str], object] | None,
+) -> dict[str, Any]:
     """For generic web (jina-reader): if primary fails quality (insufficient_content)
     Parallel can be tried with --allow-paid. blocked_needs_browser/auth_required/
     captcha route to interactive-browser instead. Reddit/X never fall back to
@@ -170,12 +340,19 @@ def _maybe_paid_fallback(primary: dict[str, Any], url: str, route: str, ctx: dic
                 "primary_status": status,
             },
         }
-    paid_ctx = ctx
-    if ctx.get("http_client_is_default"):
-        paid_ctx = {**ctx}
-        paid_ctx.pop("http_client", None)
-        paid_ctx.pop("http_client_is_default", None)
-    return fetch_parallel(url, paid_ctx)
+    parallel_client = _resolve_provider_client(
+        "parallel",
+        primary_route=route,
+        http_client=http_client,
+        http_client_factory=http_client_factory,
+    )
+    if primary_client is not None and parallel_client is primary_client:
+        return _jina_local_result(
+            "tool_setup_failed",
+            code="provider_client_isolation_failed",
+            message="Jina and Parallel require distinct HTTP clients",
+        )
+    return fetch_parallel(url, ctx, http_client=parallel_client)
 
 
 def _shape_envelope(result: dict[str, Any], url: str, route: str) -> dict[str, Any]:
@@ -221,7 +398,14 @@ def _finalize(
         payload["evidence"]["original_chars"] = original
     else:
         payload["evidence"]["truncated"] = False
-    if payload.get("status") in {"blocked_needs_browser", "captcha_required", "auth_required"}:
+    error_code = (payload.get("error") or {}).get("code")
+    if error_code == "jina_auth_required":
+        payload["next_path"] = "read-web"
+    elif payload.get("status") in {
+        "blocked_needs_browser",
+        "captcha_required",
+        "auth_required",
+    }:
         payload["next_path"] = "interactive-browser"
     # Audit emission moved to cli._emit dispatcher (single source of truth).
     # The dispatcher reads route + cached + session_id + invoking_agent

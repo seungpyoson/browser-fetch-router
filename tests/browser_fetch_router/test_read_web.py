@@ -1,4 +1,11 @@
+import threading
+import time
+
+import pytest
+
 from browser_fetch_router.read_web import classify_route
+
+SYNTHETIC_JINA_KEY = "jina_" + "A" * 24
 
 
 def test_x_routes_to_fxtwitter():
@@ -16,6 +23,606 @@ def test_generic_routes_to_jina():
     assert classify_route("https://example.com/") == "jina-reader"
 
 
+@pytest.mark.parametrize("allow_jina_auth", [False, True])
+@pytest.mark.parametrize("allow_paid", [False, True])
+def test_read_web_keeps_jina_and_parallel_flags_independent(
+    monkeypatch,
+    tmp_path,
+    allow_jina_auth,
+    allow_paid,
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    from browser_fetch_router import read_web as module
+
+    credential_reads = []
+    bucket_args = []
+    seen = {}
+
+    def credential_state(env_var):
+        credential_reads.append(("state", env_var))
+        return "configured"
+
+    def credential(env_var):
+        credential_reads.append(("value", env_var))
+        return SYNTHETIC_JINA_KEY
+
+    class Bucket:
+        def __init__(self, path, provider, *, capacity, refill_seconds):
+            bucket_args.append((path, provider, capacity, refill_seconds))
+
+        def consume(self):
+            return True
+
+    def fake_jina(url, ctx, *, credential=None, http_client=None):
+        seen.update(ctx=ctx, credential=credential, http_client=http_client)
+        return {
+            "status": "ok",
+            "provider": "jina-reader",
+            "route": "jina-reader",
+            "content_markdown": "content",
+            "evidence": {},
+            "error": None,
+        }
+
+    monkeypatch.setattr(module, "provider_credential_state", credential_state)
+    monkeypatch.setattr(module, "provider_credential", credential)
+    monkeypatch.setattr(module, "TokenBucket", Bucket)
+    monkeypatch.setattr(module, "fetch_jina", fake_jina)
+
+    result = module.read_web(
+        "https://example.com/article",
+        allow_jina_auth=allow_jina_auth,
+        allow_paid=allow_paid,
+        no_cache=True,
+    )
+
+    assert result["status"] == "ok"
+    assert seen["ctx"]["allow_jina_auth"] is allow_jina_auth
+    assert seen["ctx"]["allow_paid"] is allow_paid
+    assert seen["credential"] == (
+        SYNTHETIC_JINA_KEY if allow_jina_auth else None
+    )
+    if allow_jina_auth:
+        assert credential_reads == [
+            ("state", "JINA_API_KEY"),
+            ("value", "JINA_API_KEY"),
+        ]
+        assert len(bucket_args) == 1
+    else:
+        assert credential_reads == []
+        assert bucket_args == []
+
+
+@pytest.mark.parametrize(
+    ("url", "provider_attr", "provider_name"),
+    [
+        ("https://x.com/jack/status/20", "fetch_fxtwitter", "fxtwitter"),
+        ("https://www.reddit.com/r/python/", "fetch_reddit", "reddit-json"),
+    ],
+)
+def test_non_jina_routes_ignore_jina_auth_flag(
+    monkeypatch,
+    tmp_path,
+    url,
+    provider_attr,
+    provider_name,
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    from browser_fetch_router import read_web as module
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("non-Jina route touched Jina credential or limiter")
+
+    def provider(_url, ctx, *, http_client=None):
+        return {
+            "status": "ok",
+            "provider": provider_name,
+            "route": provider_name,
+            "content_markdown": "content",
+            "evidence": {"allow_jina_auth_seen": ctx["allow_jina_auth"]},
+            "error": None,
+        }
+
+    monkeypatch.setattr(module, "provider_credential_state", forbidden)
+    monkeypatch.setattr(module, "provider_credential", forbidden)
+    monkeypatch.setattr(module, "TokenBucket", forbidden)
+    monkeypatch.setattr(module, provider_attr, provider)
+
+    result = module.read_web(
+        url,
+        allow_jina_auth=True,
+        no_cache=True,
+    )
+
+    assert result["status"] == "ok"
+    assert result["provider"] == provider_name
+
+
+def test_router_uses_distinct_provider_scoped_clients(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    from browser_fetch_router import read_web as module
+
+    jina_client = object()
+    parallel_client = object()
+    seen = {}
+
+    monkeypatch.setattr(
+        module,
+        "provider_credential_state",
+        lambda _env_var: "configured",
+    )
+    monkeypatch.setattr(
+        module,
+        "provider_credential",
+        lambda _env_var: SYNTHETIC_JINA_KEY,
+    )
+
+    class Bucket:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def consume(self):
+            return True
+
+    def fake_jina(url, ctx, *, credential=None, http_client=None):
+        seen["jina"] = (ctx, credential, http_client)
+        return {
+            "status": "insufficient_content",
+            "provider": "jina-reader",
+            "route": "jina-reader",
+            "evidence": {},
+            "error": {"code": "jina_low_quality"},
+        }
+
+    def fake_parallel(url, ctx, *, http_client=None):
+        seen["parallel"] = (ctx, http_client)
+        return {
+            "status": "ok",
+            "provider": "parallel",
+            "route": "parallel",
+            "content_markdown": "paid content",
+            "evidence": {},
+            "error": None,
+        }
+
+    monkeypatch.setattr(module, "TokenBucket", Bucket)
+    monkeypatch.setattr(module, "fetch_jina", fake_jina)
+    monkeypatch.setattr(module, "fetch_parallel", fake_parallel)
+
+    result = module.read_web(
+        "https://example.com/article",
+        allow_jina_auth=True,
+        allow_paid=True,
+        no_cache=True,
+        http_client_factory=lambda provider: {
+            "jina-reader": jina_client,
+            "parallel": parallel_client,
+        }[provider],
+    )
+
+    assert result["status"] == "ok"
+    jina_ctx, credential, actual_jina_client = seen["jina"]
+    parallel_ctx, actual_parallel_client = seen["parallel"]
+    assert actual_jina_client is jina_client
+    assert actual_parallel_client is parallel_client
+    assert actual_parallel_client is not actual_jina_client
+    assert credential == SYNTHETIC_JINA_KEY
+    for ctx in (jina_ctx, parallel_ctx):
+        assert "http_client" not in ctx
+        assert "credential" not in ctx
+        assert "Authorization" not in ctx
+
+
+def test_router_rejects_reused_jina_client_before_parallel(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    from browser_fetch_router import read_web as module
+
+    shared_client = object()
+    parallel_called = False
+
+    monkeypatch.setattr(
+        module,
+        "fetch_jina",
+        lambda url, ctx, **kwargs: {
+            "status": "insufficient_content",
+            "provider": "jina-reader",
+            "route": "jina-reader",
+            "evidence": {},
+            "error": {"code": "jina_low_quality"},
+        },
+    )
+
+    def fake_parallel(*_args, **_kwargs):
+        nonlocal parallel_called
+        parallel_called = True
+        raise AssertionError("Parallel must not receive the Jina client")
+
+    monkeypatch.setattr(module, "fetch_parallel", fake_parallel)
+
+    result = module.read_web(
+        "https://example.com/article",
+        allow_paid=True,
+        no_cache=True,
+        http_client_factory=lambda _provider: shared_client,
+    )
+
+    assert result["status"] == "tool_setup_failed"
+    assert result["error"]["code"] == "provider_client_isolation_failed"
+    assert parallel_called is False
+
+
+def test_jina_legacy_cache_misses_and_modes_do_not_cross(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    from browser_fetch_router import read_web as module
+    from browser_fetch_router.cache import CacheStore, cache_key
+    from browser_fetch_router.paths import cache_dir
+    from browser_fetch_router.url_safety import normalize_and_validate_url
+
+    url = normalize_and_validate_url("https://example.com/article")
+    store = CacheStore(cache_dir() / "web")
+    store.write(
+        cache_key("jina-reader", url),
+        {
+            "status": "ok",
+            "provider": "jina-reader",
+            "route": "jina-reader",
+            "content_markdown": "legacy",
+            "evidence": {},
+            "error": None,
+        },
+        ttl_seconds=600,
+    )
+    monkeypatch.setattr(
+        module,
+        "provider_credential_state",
+        lambda _env_var: "configured",
+    )
+    monkeypatch.setattr(
+        module,
+        "provider_credential",
+        lambda _env_var: SYNTHETIC_JINA_KEY,
+    )
+
+    class Bucket:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def consume(self):
+            return True
+
+    monkeypatch.setattr(module, "TokenBucket", Bucket)
+    monkeypatch.setattr(
+        module,
+        "fetch_jina",
+        lambda _url, ctx, *, credential=None, http_client=None: {
+            "status": "ok",
+            "provider": "jina-reader",
+            "route": "jina-reader",
+            "content_markdown": (
+                "authenticated" if ctx["allow_jina_auth"] else "anonymous"
+            ),
+            "evidence": {},
+            "error": None,
+        },
+    )
+
+    anonymous = module.read_web(url)
+    authenticated = module.read_web(url, allow_jina_auth=True)
+
+    assert anonymous["content_markdown"] == "anonymous"
+    assert authenticated["content_markdown"] == "authenticated"
+    assert anonymous["evidence"]["cached"] is False
+    assert authenticated["evidence"]["cached"] is False
+
+
+def test_authenticated_cache_hit_precedes_key_and_limiter_checks(
+    monkeypatch,
+    tmp_path,
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    from browser_fetch_router import read_web as module
+
+    monkeypatch.setattr(
+        module,
+        "provider_credential_state",
+        lambda _env_var: "configured",
+    )
+    monkeypatch.setattr(
+        module,
+        "provider_credential",
+        lambda _env_var: SYNTHETIC_JINA_KEY,
+    )
+
+    class Bucket:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def consume(self):
+            return True
+
+    monkeypatch.setattr(module, "TokenBucket", Bucket)
+    monkeypatch.setattr(
+        module,
+        "fetch_jina",
+        lambda *_args, **_kwargs: {
+            "status": "ok",
+            "provider": "jina-reader",
+            "route": "jina-reader",
+            "content_markdown": "warm",
+            "evidence": {},
+            "error": None,
+        },
+    )
+
+    first = module.read_web(
+        "https://example.com/article",
+        allow_jina_auth=True,
+    )
+    assert first["evidence"]["cached"] is False
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("warm cache hit touched credential or limiter")
+
+    monkeypatch.setattr(module, "provider_credential_state", forbidden)
+    monkeypatch.setattr(module, "provider_credential", forbidden)
+    monkeypatch.setattr(module, "TokenBucket", forbidden)
+    monkeypatch.setattr(module, "fetch_jina", forbidden)
+
+    second = module.read_web(
+        "https://example.com/article",
+        allow_jina_auth=True,
+    )
+    assert second["status"] == "ok"
+    assert second["evidence"]["cached"] is True
+    assert second["content_markdown"] == "warm"
+
+
+@pytest.mark.parametrize(
+    ("credential_state", "expected_code"),
+    [
+        ("missing", "jina_key_missing"),
+        ("malformed", "jina_key_malformed"),
+    ],
+)
+def test_missing_or_malformed_jina_key_uses_no_bucket_or_network(
+    monkeypatch,
+    tmp_path,
+    credential_state,
+    expected_code,
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    from browser_fetch_router import read_web as module
+
+    monkeypatch.setattr(
+        module,
+        "provider_credential_state",
+        lambda _env_var: credential_state,
+    )
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("invalid credential consumed a token or used network")
+
+    monkeypatch.setattr(module, "provider_credential", forbidden)
+    monkeypatch.setattr(module, "TokenBucket", forbidden)
+    monkeypatch.setattr(module, "fetch_jina", forbidden)
+
+    result = module.read_web(
+        "https://example.com/article",
+        allow_jina_auth=True,
+        no_cache=True,
+    )
+
+    assert result["status"] == "quota_or_key_missing"
+    assert result["error"]["code"] == expected_code
+
+
+def test_local_jina_limiter_contract_and_retry_hint(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    from browser_fetch_router import read_web as module
+    from browser_fetch_router.paths import state_dir
+
+    args = []
+    monkeypatch.setattr(
+        module,
+        "provider_credential_state",
+        lambda _env_var: "configured",
+    )
+    monkeypatch.setattr(
+        module,
+        "provider_credential",
+        lambda _env_var: SYNTHETIC_JINA_KEY,
+    )
+
+    class ExhaustedBucket:
+        def __init__(self, path, provider, *, capacity, refill_seconds):
+            args.append((path, provider, capacity, refill_seconds))
+
+        def consume(self):
+            return False
+
+        def retry_after_seconds(self):
+            return 2.5
+
+    monkeypatch.setattr(module, "TokenBucket", ExhaustedBucket)
+    monkeypatch.setattr(
+        module,
+        "fetch_jina",
+        lambda *_args, **_kwargs: pytest.fail("rate-limited request reached Jina"),
+    )
+
+    result = module.read_web(
+        "https://example.com/article",
+        allow_jina_auth=True,
+        no_cache=True,
+    )
+
+    assert args == [
+        (state_dir() / "cost.db", "jina-reader-auth", 20, 60),
+    ]
+    assert result["status"] == "rate_limited"
+    assert result["error"]["code"] == "jina_local_rate_limited"
+    assert result["error"]["retry_after_seconds"] == 2.5
+
+
+def test_limiter_storage_failure_is_static_and_skips_jina(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    from browser_fetch_router import read_web as module
+    from browser_fetch_router.cost import CostStoreUnavailable
+
+    monkeypatch.setattr(
+        module,
+        "provider_credential_state",
+        lambda _env_var: "configured",
+    )
+    monkeypatch.setattr(
+        module,
+        "provider_credential",
+        lambda _env_var: SYNTHETIC_JINA_KEY,
+    )
+
+    class BrokenBucket:
+        def __init__(self, *_args, **_kwargs):
+            raise CostStoreUnavailable()
+
+    monkeypatch.setattr(module, "TokenBucket", BrokenBucket)
+    monkeypatch.setattr(
+        module,
+        "fetch_jina",
+        lambda *_args, **_kwargs: pytest.fail("broken limiter reached Jina"),
+    )
+
+    result = module.read_web(
+        "https://example.com/article",
+        allow_jina_auth=True,
+        no_cache=True,
+    )
+
+    assert result["status"] == "tool_setup_failed"
+    assert result["error"] == {
+        "code": "jina_limiter_unavailable",
+        "message": "Authenticated Jina rate limiter is unavailable",
+    }
+
+
+def test_jina_auth_recovery_and_login_wall_have_distinct_next_paths():
+    from browser_fetch_router import read_web as module
+
+    common = {
+        "schema_version": "browser-fetch-router.v1",
+        "command": "read-web",
+        "status": "auth_required",
+        "url": "https://example.com/",
+        "route": "jina-reader",
+        "provider": "jina-reader",
+        "title": None,
+        "content_markdown": None,
+        "evidence": {},
+    }
+    auth_required = module._finalize(
+        {
+            **common,
+            "error": {
+                "code": "jina_auth_required",
+                "retry_flag": "--allow-jina-auth",
+            },
+        },
+        common["url"],
+        common["route"],
+        50_000,
+        cached_hit=False,
+        session_id=None,
+        invoking_agent=None,
+    )
+    login_wall = module._finalize(
+        {**common, "error": {"code": "jina_login_wall"}},
+        common["url"],
+        common["route"],
+        50_000,
+        cached_hit=False,
+        session_id=None,
+        invoking_agent=None,
+    )
+
+    assert auth_required["next_path"] == "read-web"
+    assert auth_required["error"]["retry_flag"] == "--allow-jina-auth"
+    assert login_wall["next_path"] == "interactive-browser"
+
+
+def test_concurrent_authenticated_miss_consumes_one_token_and_dispatches_once(
+    monkeypatch,
+    tmp_path,
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    from browser_fetch_router import read_web as module
+
+    entered = threading.Event()
+    release = threading.Event()
+    dispatches = []
+    token_consumes = []
+    results = []
+    monkeypatch.setattr(
+        module,
+        "provider_credential_state",
+        lambda _env_var: "configured",
+    )
+    monkeypatch.setattr(
+        module,
+        "provider_credential",
+        lambda _env_var: SYNTHETIC_JINA_KEY,
+    )
+
+    class Bucket:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def consume(self):
+            token_consumes.append(True)
+            return True
+
+    def fake_jina(*_args, **_kwargs):
+        dispatches.append(True)
+        entered.set()
+        assert release.wait(timeout=2.0)
+        return {
+            "status": "ok",
+            "provider": "jina-reader",
+            "route": "jina-reader",
+            "content_markdown": "content",
+            "evidence": {},
+            "error": None,
+        }
+
+    monkeypatch.setattr(module, "TokenBucket", Bucket)
+    monkeypatch.setattr(module, "fetch_jina", fake_jina)
+
+    def invoke():
+        results.append(
+            module.read_web(
+                "https://example.com/concurrent",
+                allow_jina_auth=True,
+            )
+        )
+
+    first = threading.Thread(target=invoke)
+    second = threading.Thread(target=invoke)
+    first.start()
+    assert entered.wait(timeout=2.0)
+    second.start()
+    time.sleep(0.1)
+    release.set()
+    first.join(timeout=3.0)
+    second.join(timeout=3.0)
+
+    assert not first.is_alive()
+    assert not second.is_alive()
+    assert len(dispatches) == 1
+    assert len(token_consumes) == 1
+    assert sorted(result["evidence"]["cached"] for result in results) == [
+        False,
+        True,
+    ]
+
+
 # --- Task 13: live provider orchestration with mocked fetches ---------------
 
 
@@ -26,7 +633,7 @@ def test_read_web_uses_fxtwitter_for_x(monkeypatch, tmp_path):
     monkeypatch.setattr(
         module,
         "fetch_fxtwitter",
-        lambda url, ctx: {
+        lambda url, ctx, **kwargs: {
             "status": "ok",
             "title": "@jack",
             "content_markdown": "hello from x",

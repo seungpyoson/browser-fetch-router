@@ -24,8 +24,13 @@ def json_url(reddit_url: str) -> str:
     return urlunsplit((parsed.scheme, netloc, path, urlencode(query), parsed.fragment))
 
 
-def fetch(url: str, ctx: dict[str, Any]) -> dict[str, Any]:
-    client: SafeHttpClient = ctx.get("http_client") or SafeHttpClient()
+def fetch(
+    url: str,
+    ctx: dict[str, Any],
+    *,
+    http_client: object | None = None,
+) -> dict[str, Any]:
+    client = http_client or ctx.get("http_client") or SafeHttpClient()
     target = json_url(url)
     try:
         response = client.get_text(target, max_bytes=2_000_000)
