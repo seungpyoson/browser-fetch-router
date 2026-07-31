@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import sys
+from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
@@ -170,7 +171,7 @@ def read_web(
                 credential=credential,
                 http_client=primary_client,
             )
-            result = _maybe_paid_fallback(
+            result, already_shaped, fallback_cached = _maybe_paid_fallback(
                 primary,
                 normalized,
                 route,
@@ -178,16 +179,32 @@ def read_web(
                 primary_client=primary_client,
                 http_client=http_client,
                 http_client_factory=http_client_factory,
+                cache=cache,
+                cache_root=cache_root,
+                shared_key=shared_key,
             )
+        else:
+            already_shaped = False
+            fallback_cached = False
 
-        payload = _shape_envelope(result, normalized, route)
-        if cache is not None and payload.get("status") == "ok":
-            write_key = (
-                shared_key
-                if route == "jina-reader" and payload.get("provider") == "parallel"
-                else mode_key
+        payload = (
+            result
+            if already_shaped
+            else _shape_envelope(result, normalized, route)
+        )
+        if fallback_cached:
+            return _finalize(
+                payload,
+                normalized,
+                route,
+                max_chars,
+                cached_hit=True,
+                session_id=session_id,
+                invoking_agent=invoking_agent,
             )
-            _write_cache(cache, write_key, payload, route=route)
+        if cache is not None and payload.get("status") == "ok":
+            if payload.get("provider") != "parallel":
+                _write_cache(cache, mode_key, payload, route=route)
         return _finalize(
             payload,
             normalized,
@@ -318,41 +335,72 @@ def _maybe_paid_fallback(
     primary_client: object | None,
     http_client: object | None,
     http_client_factory: Callable[[str], object] | None,
-) -> dict[str, Any]:
+    cache: CacheStore | None,
+    cache_root: Path,
+    shared_key: str | None,
+) -> tuple[dict[str, Any], bool, bool]:
     """For generic web (jina-reader): if primary fails quality (insufficient_content)
     Parallel can be tried with --allow-paid. blocked_needs_browser/auth_required/
     captcha route to interactive-browser instead. Reddit/X never fall back to
     Parallel in v1."""
     if route != "jina-reader":
-        return primary
+        return primary, False, False
     status = primary.get("status")
     # Only "insufficient_content" is a candidate for paid extraction. Browser-
     # required statuses route to interactive-browser, not Parallel.
     if status != "insufficient_content":
-        return primary
+        return primary, False, False
     if not ctx.get("allow_paid"):
-        return {
-            **primary,
-            "status": "quota_or_key_missing",
-            "error": {
-                "code": "paid_fallback_not_allowed",
-                "message": "Jina returned low-quality content. Pass --allow-paid to try Parallel.",
-                "primary_status": status,
+        return (
+            {
+                **primary,
+                "status": "quota_or_key_missing",
+                "error": {
+                    "code": "paid_fallback_not_allowed",
+                    "message": "Jina returned low-quality content. Pass --allow-paid to try Parallel.",
+                    "primary_status": status,
+                },
             },
-        }
-    parallel_client = _resolve_provider_client(
-        "parallel",
-        primary_route=route,
-        http_client=http_client,
-        http_client_factory=http_client_factory,
-    )
-    if primary_client is not None and parallel_client is primary_client:
-        return _jina_local_result(
-            "tool_setup_failed",
-            code="provider_client_isolation_failed",
-            message="Jina and Parallel require distinct HTTP clients",
+            False,
+            False,
         )
-    return fetch_parallel(url, ctx, http_client=parallel_client)
+
+    def dispatch_parallel() -> dict[str, Any]:
+        parallel_client = _resolve_provider_client(
+            "parallel",
+            primary_route=route,
+            http_client=http_client,
+            http_client_factory=http_client_factory,
+        )
+        if primary_client is not None and parallel_client is primary_client:
+            return _jina_local_result(
+                "tool_setup_failed",
+                code="provider_client_isolation_failed",
+                message="Jina and Parallel require distinct HTTP clients",
+            )
+        return fetch_parallel(url, ctx, http_client=parallel_client)
+
+    if cache is None or shared_key is None:
+        return dispatch_parallel(), False, False
+
+    shared_lock = InflightLock(cache_root, shared_key)
+    try:
+        lock_acquired = shared_lock.acquire(timeout_seconds=5.0)
+        cached = cache.read(shared_key)
+        if cached is not None:
+            return cached, True, True
+        if not lock_acquired:
+            # Best-effort timeout policy: proceed without claiming exactly-once
+            # paid dispatch. A later cache write still reduces future repeats.
+            pass
+        result = dispatch_parallel()
+        if result.get("status") != "ok":
+            return result, False, False
+        payload = _shape_envelope(result, url, route)
+        _write_cache(cache, shared_key, payload, route=route)
+        return payload, True, False
+    finally:
+        shared_lock.release()
 
 
 def _shape_envelope(result: dict[str, Any], url: str, route: str) -> dict[str, Any]:

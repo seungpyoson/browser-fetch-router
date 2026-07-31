@@ -623,6 +623,316 @@ def test_concurrent_authenticated_miss_consumes_one_token_and_dispatches_once(
     ]
 
 
+def test_shared_parallel_cache_reused_without_allow_paid_across_jina_modes(
+    monkeypatch,
+    tmp_path,
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    from browser_fetch_router import read_web as module
+
+    calls = {"jina": 0, "parallel": 0}
+
+    def fake_jina(*_args, **_kwargs):
+        calls["jina"] += 1
+        return {
+            "status": "insufficient_content",
+            "provider": "jina-reader",
+            "route": "jina-reader",
+            "evidence": {},
+            "error": {"code": "jina_low_quality"},
+        }
+
+    def fake_parallel(*_args, **_kwargs):
+        calls["parallel"] += 1
+        return {
+            "status": "ok",
+            "provider": "parallel",
+            "route": "parallel",
+            "content_markdown": "paid content",
+            "evidence": {},
+            "error": None,
+        }
+
+    monkeypatch.setattr(module, "fetch_jina", fake_jina)
+    monkeypatch.setattr(module, "fetch_parallel", fake_parallel)
+    first = module.read_web(
+        "https://example.com/shared",
+        allow_paid=True,
+    )
+    assert first["provider"] == "parallel"
+    assert first["evidence"]["cached"] is False
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("shared fallback hit performed new auth or network work")
+
+    monkeypatch.setattr(module, "provider_credential_state", forbidden)
+    monkeypatch.setattr(module, "provider_credential", forbidden)
+    monkeypatch.setattr(module, "TokenBucket", forbidden)
+    monkeypatch.setattr(module, "fetch_jina", forbidden)
+    monkeypatch.setattr(module, "fetch_parallel", forbidden)
+
+    second = module.read_web(
+        "https://example.com/shared",
+        allow_jina_auth=True,
+        allow_paid=False,
+    )
+
+    assert second["provider"] == "parallel"
+    assert second["evidence"]["cached"] is True
+    assert second["content_markdown"] == "paid content"
+    assert calls == {"jina": 1, "parallel": 1}
+
+
+def test_no_cache_bypasses_shared_parallel_cache_and_locks(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    from browser_fetch_router import read_web as module
+
+    monkeypatch.setattr(
+        module,
+        "fetch_jina",
+        lambda *_args, **_kwargs: {
+            "status": "insufficient_content",
+            "provider": "jina-reader",
+            "route": "jina-reader",
+            "evidence": {},
+            "error": {"code": "jina_low_quality"},
+        },
+    )
+    monkeypatch.setattr(
+        module,
+        "fetch_parallel",
+        lambda *_args, **_kwargs: {
+            "status": "ok",
+            "provider": "parallel",
+            "route": "parallel",
+            "content_markdown": "paid content",
+            "evidence": {},
+            "error": None,
+        },
+    )
+    module.read_web("https://example.com/no-cache", allow_paid=True)
+
+    def forbidden_lock(*_args, **_kwargs):
+        raise AssertionError("--no-cache created an in-flight lock")
+
+    monkeypatch.setattr(module, "InflightLock", forbidden_lock)
+    result = module.read_web(
+        "https://example.com/no-cache",
+        no_cache=True,
+        allow_paid=False,
+    )
+
+    assert result["status"] == "quota_or_key_missing"
+    assert result["error"]["code"] == "paid_fallback_not_allowed"
+    assert result["evidence"]["cached"] is False
+
+
+def test_concurrent_cross_mode_fallback_dispatches_parallel_once(
+    monkeypatch,
+    tmp_path,
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    from browser_fetch_router import read_web as module
+
+    primary_barrier = threading.Barrier(2)
+    parallel_entered = threading.Event()
+    release_parallel = threading.Event()
+    parallel_calls = []
+    results = []
+
+    monkeypatch.setattr(
+        module,
+        "provider_credential_state",
+        lambda _env_var: "configured",
+    )
+    monkeypatch.setattr(
+        module,
+        "provider_credential",
+        lambda _env_var: SYNTHETIC_JINA_KEY,
+    )
+
+    class Bucket:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def consume(self):
+            return True
+
+    def fake_jina(*_args, **_kwargs):
+        primary_barrier.wait(timeout=2.0)
+        return {
+            "status": "insufficient_content",
+            "provider": "jina-reader",
+            "route": "jina-reader",
+            "evidence": {},
+            "error": {"code": "jina_low_quality"},
+        }
+
+    def fake_parallel(*_args, **_kwargs):
+        parallel_calls.append(True)
+        parallel_entered.set()
+        assert release_parallel.wait(timeout=2.0)
+        return {
+            "status": "ok",
+            "provider": "parallel",
+            "route": "parallel",
+            "content_markdown": "paid content",
+            "evidence": {},
+            "error": None,
+        }
+
+    monkeypatch.setattr(module, "TokenBucket", Bucket)
+    monkeypatch.setattr(module, "fetch_jina", fake_jina)
+    monkeypatch.setattr(module, "fetch_parallel", fake_parallel)
+
+    def invoke(authenticated):
+        results.append(
+            module.read_web(
+                "https://example.com/cross-mode",
+                allow_jina_auth=authenticated,
+                allow_paid=True,
+            )
+        )
+
+    anonymous = threading.Thread(target=invoke, args=(False,))
+    authenticated = threading.Thread(target=invoke, args=(True,))
+    anonymous.start()
+    authenticated.start()
+    assert parallel_entered.wait(timeout=2.0)
+    time.sleep(0.1)
+    release_parallel.set()
+    anonymous.join(timeout=3.0)
+    authenticated.join(timeout=3.0)
+
+    assert not anonymous.is_alive()
+    assert not authenticated.is_alive()
+    assert len(parallel_calls) == 1
+    assert sorted(result["evidence"]["cached"] for result in results) == [
+        False,
+        True,
+    ]
+
+
+def test_shared_fallback_cache_write_precedes_shared_lock_release(
+    monkeypatch,
+    tmp_path,
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    from browser_fetch_router import read_web as module
+    from browser_fetch_router.cache import cache_key
+    from browser_fetch_router.url_safety import normalize_and_validate_url
+
+    normalized = normalize_and_validate_url("https://example.com/ordered")
+    shared_key = cache_key(module.JINA_PARALLEL_CACHE_NAMESPACE, normalized)
+    events = []
+    real_lock = module.InflightLock
+    real_write = module.CacheStore.write
+
+    class RecordingLock:
+        def __init__(self, root, key):
+            self.key = key
+            self.inner = real_lock(root, key)
+
+        def acquire(self, *, timeout_seconds=5.0):
+            return self.inner.acquire(timeout_seconds=timeout_seconds)
+
+        def release(self):
+            if self.key == shared_key:
+                events.append("shared_release")
+            self.inner.release()
+
+    def recording_write(self, key, payload, *, ttl_seconds):
+        real_write(self, key, payload, ttl_seconds=ttl_seconds)
+        if key == shared_key:
+            events.append("shared_write")
+
+    monkeypatch.setattr(module, "InflightLock", RecordingLock)
+    monkeypatch.setattr(module.CacheStore, "write", recording_write)
+    monkeypatch.setattr(
+        module,
+        "fetch_jina",
+        lambda *_args, **_kwargs: {
+            "status": "insufficient_content",
+            "provider": "jina-reader",
+            "route": "jina-reader",
+            "evidence": {},
+            "error": {"code": "jina_low_quality"},
+        },
+    )
+    monkeypatch.setattr(
+        module,
+        "fetch_parallel",
+        lambda *_args, **_kwargs: {
+            "status": "ok",
+            "provider": "parallel",
+            "route": "parallel",
+            "content_markdown": "paid content",
+            "evidence": {},
+            "error": None,
+        },
+    )
+
+    result = module.read_web(normalized, allow_paid=True)
+
+    assert result["status"] == "ok"
+    assert events == ["shared_write", "shared_release"]
+
+
+def test_shared_fallback_lock_timeout_proceeds_best_effort(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    from browser_fetch_router import read_web as module
+    from browser_fetch_router.cache import cache_key
+    from browser_fetch_router.url_safety import normalize_and_validate_url
+
+    normalized = normalize_and_validate_url("https://example.com/timeout")
+    shared_key = cache_key(module.JINA_PARALLEL_CACHE_NAMESPACE, normalized)
+    acquired = []
+    parallel_calls = []
+
+    class TimeoutRecordingLock:
+        def __init__(self, _root, key):
+            self.key = key
+
+        def acquire(self, *, timeout_seconds=5.0):
+            acquired.append((self.key, timeout_seconds))
+            return self.key != shared_key
+
+        def release(self):
+            pass
+
+    monkeypatch.setattr(module, "InflightLock", TimeoutRecordingLock)
+    monkeypatch.setattr(
+        module,
+        "fetch_jina",
+        lambda *_args, **_kwargs: {
+            "status": "insufficient_content",
+            "provider": "jina-reader",
+            "route": "jina-reader",
+            "evidence": {},
+            "error": {"code": "jina_low_quality"},
+        },
+    )
+
+    def fake_parallel(*_args, **_kwargs):
+        parallel_calls.append(True)
+        return {
+            "status": "ok",
+            "provider": "parallel",
+            "route": "parallel",
+            "content_markdown": "paid content",
+            "evidence": {},
+            "error": None,
+        }
+
+    monkeypatch.setattr(module, "fetch_parallel", fake_parallel)
+
+    result = module.read_web(normalized, allow_paid=True)
+
+    assert result["status"] == "ok"
+    assert shared_key in [key for key, _timeout in acquired]
+    assert len(parallel_calls) == 1
+
+
 # --- Task 13: live provider orchestration with mocked fetches ---------------
 
 
