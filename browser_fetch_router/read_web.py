@@ -8,7 +8,11 @@ from urllib.parse import urlsplit
 
 from browser_fetch_router.audit import sanitize_output_payload
 from browser_fetch_router.cache import CacheStore, InflightLock, ROUTE_TTLS, cache_key
-from browser_fetch_router.cost import CostStoreUnavailable, TokenBucket
+from browser_fetch_router.cost import (
+    PROVIDER_BUCKETS,
+    CostStoreUnavailable,
+    TokenBucket,
+)
 from browser_fetch_router.env_allowlist import (
     provider_credential,
     provider_credential_state,
@@ -129,6 +133,7 @@ def read_web(
 
         credential: str | None = None
         primary_client: object | None = None
+        jina_authenticated_get_text: Callable[..., Any] | None = None
         if route == "jina-reader" and allow_jina_auth:
             credential_state = provider_credential_state("JINA_API_KEY")
             if credential_state != "configured":
@@ -154,23 +159,48 @@ def read_web(
                         message="JINA_API_KEY is malformed",
                     )
                 else:
-                    result = _consume_jina_bucket()
+                    primary_client = _resolve_provider_client(
+                        route,
+                        primary_route=route,
+                        http_client=http_client,
+                        http_client_factory=http_client_factory,
+                    )
+                    prepared_client = _jina.prepare_authenticated_client(
+                        primary_client
+                    )
+                    if prepared_client is None:
+                        result = _jina_local_result(
+                            "tool_setup_failed",
+                            code="jina_http_client_incompatible",
+                            message=(
+                                "Configured HTTP client cannot make "
+                                "authenticated Jina requests"
+                            ),
+                        )
+                    else:
+                        (
+                            primary_client,
+                            jina_authenticated_get_text,
+                        ) = prepared_client
+                        result = _consume_jina_bucket()
         else:
             result = None
 
         if result is None:
-            primary_client = _resolve_provider_client(
-                route,
-                primary_route=route,
-                http_client=http_client,
-                http_client_factory=http_client_factory,
-            )
+            if primary_client is None:
+                primary_client = _resolve_provider_client(
+                    route,
+                    primary_route=route,
+                    http_client=http_client,
+                    http_client_factory=http_client_factory,
+                )
             primary = _dispatch_primary(
                 route,
                 normalized,
                 ctx,
                 credential=credential,
                 http_client=primary_client,
+                jina_authenticated_get_text=jina_authenticated_get_text,
             )
             result, already_shaped, fallback_cached = _maybe_paid_fallback(
                 primary,
@@ -264,12 +294,13 @@ def _resolve_provider_client(
 
 
 def _consume_jina_bucket() -> dict[str, Any] | None:
+    bucket_config = PROVIDER_BUCKETS["jina-reader-auth"]
     try:
         bucket = TokenBucket(
             state_dir() / "cost.db",
             "jina-reader-auth",
-            capacity=20,
-            refill_seconds=60,
+            capacity=int(bucket_config["capacity"]),
+            refill_seconds=float(bucket_config["refill_seconds"]),
         )
         if bucket.consume():
             return None
@@ -314,17 +345,19 @@ def _dispatch_primary(
     *,
     credential: str | None,
     http_client: object | None,
+    jina_authenticated_get_text: Callable[..., Any] | None,
 ) -> dict[str, Any]:
     if route == "fxtwitter":
         return fetch_fxtwitter(url, ctx, http_client=http_client)
     if route == "reddit-json":
         return fetch_reddit(url, ctx, http_client=http_client)
-    return fetch_jina(
-        url,
-        ctx,
-        credential=credential,
-        http_client=http_client,
-    )
+    kwargs: dict[str, Any] = {
+        "credential": credential,
+        "http_client": http_client,
+    }
+    if jina_authenticated_get_text is not None:
+        kwargs["_authenticated_get_text"] = jina_authenticated_get_text
+    return fetch_jina(url, ctx, **kwargs)
 
 
 def _maybe_paid_fallback(

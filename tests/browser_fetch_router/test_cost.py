@@ -2,6 +2,7 @@ import multiprocessing
 import sqlite3
 import stat
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -34,6 +35,23 @@ def _construct_cost_store(path: str, kind: str, results) -> None:
         results.put((type(exc).__name__, str(exc)))
     else:
         results.put(None)
+
+
+def _consume_shared_bucket(path: str, ready, start, results) -> None:
+    from browser_fetch_router.cost import TokenBucket
+
+    bucket = TokenBucket(
+        Path(path),
+        "jina-reader-auth",
+        capacity=20,
+        refill_seconds=60,
+    )
+    ready.put(True)
+    start.wait(timeout=5.0)
+    try:
+        results.put(bucket.consume(now=100.0))
+    except Exception as exc:  # pragma: no cover - asserted in parent process
+        results.put((type(exc).__name__, str(exc)))
 
 
 def test_cost_cap_blocks_second_charge(tmp_path):
@@ -254,6 +272,36 @@ def test_sentinel_lock_keeps_existing_blocking_context_contract(tmp_path):
         assert lock_path.exists()
 
 
+def test_cost_store_initializer_deadline_includes_held_sentinel(tmp_path):
+    from browser_fetch_router import cost
+
+    db_path = tmp_path / "cost.db"
+    lock_path = db_path.with_name(f".{db_path.name}.init.lock")
+    context = multiprocessing.get_context("fork")
+    ready = context.Event()
+    release = context.Event()
+    process = context.Process(
+        target=_hold_sentinel,
+        args=(str(lock_path), ready, release),
+    )
+    process.start()
+    assert ready.wait(timeout=2.0)
+    try:
+        started = time.monotonic()
+        with pytest.raises(
+            cost.CostStoreUnavailable,
+            match="cost_store_unavailable",
+        ):
+            cost._initialize_cost_store(db_path, timeout_seconds=0.2)
+        assert time.monotonic() - started < 1.0
+    finally:
+        release.set()
+        process.join(timeout=2.0)
+        if process.is_alive():
+            process.terminate()
+            process.join(timeout=2.0)
+
+
 def test_mixed_cost_store_cold_start_is_cross_process_safe(tmp_path):
     db_path = tmp_path / "private" / "cost.db"
     context = multiprocessing.get_context("fork")
@@ -309,6 +357,42 @@ def test_cost_store_initialization_uses_static_unavailable_error(
     assert time.monotonic() - started < 10.5
 
 
+def test_cost_store_initializer_fails_if_combined_stages_exceed_deadline(
+    monkeypatch,
+    tmp_path,
+):
+    from browser_fetch_router import cost
+
+    ticks = iter((0.0, 0.02, 0.04, 0.06, 0.08, 0.10))
+    monkeypatch.setattr(cost.time, "monotonic", lambda: next(ticks))
+    monkeypatch.setattr(cost, "ensure_private_dir", lambda _path: None)
+
+    class ImmediateLock:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+    @contextmanager
+    def immediate_connection(*_args, **_kwargs):
+        yield object()
+
+    monkeypatch.setattr(cost, "SentinelLock", ImmediateLock)
+    monkeypatch.setattr(cost, "_connect", immediate_connection)
+    monkeypatch.setattr(cost, "_ensure_schema", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(cost.os, "chmod", lambda *_args, **_kwargs: None)
+
+    with pytest.raises(cost.CostStoreUnavailable, match="cost_store_unavailable"):
+        cost._initialize_cost_store(
+            tmp_path / "cost.db",
+            timeout_seconds=0.05,
+        )
+
+
 @pytest.mark.parametrize("operation", ["consume", "retry_after_seconds"])
 def test_token_bucket_storage_failures_use_static_unavailable_error(
     tmp_path,
@@ -352,6 +436,43 @@ def test_jina_auth_bucket_shares_state_and_refills_continuously(tmp_path):
     assert second.consume(now=103.0)
 
 
+def test_jina_auth_bucket_spend_is_atomic_across_processes(tmp_path):
+    from browser_fetch_router.cost import TokenBucket
+
+    db_path = tmp_path / "cost.db"
+    TokenBucket(
+        db_path,
+        "jina-reader-auth",
+        capacity=20,
+        refill_seconds=60,
+    )
+    context = multiprocessing.get_context("fork")
+    ready = context.Queue()
+    start = context.Event()
+    results = context.Queue()
+    processes = [
+        context.Process(
+            target=_consume_shared_bucket,
+            args=(str(db_path), ready, start, results),
+        )
+        for _ in range(32)
+    ]
+
+    for process in processes:
+        process.start()
+    for _ in processes:
+        assert ready.get(timeout=5.0) is True
+    start.set()
+    for process in processes:
+        process.join(timeout=10.0)
+
+    assert all(not process.is_alive() for process in processes)
+    outcomes = [results.get(timeout=1.0) for _ in processes]
+    assert all(isinstance(outcome, bool) for outcome in outcomes)
+    assert outcomes.count(True) == 20
+    assert outcomes.count(False) == 12
+
+
 def test_jina_auth_bucket_clamps_backward_and_forward_clock_changes(tmp_path):
     from browser_fetch_router.cost import TokenBucket
 
@@ -364,7 +485,17 @@ def test_jina_auth_bucket_clamps_backward_and_forward_clock_changes(tmp_path):
     assert [bucket.consume(now=100.0) for _ in range(20)] == [True] * 20
 
     assert not bucket.consume(now=90.0)
-    assert bucket.retry_after_seconds(now=90.0) == pytest.approx(3.0)
+    retry_after = bucket.retry_after_seconds(now=90.0)
+    assert retry_after == pytest.approx(13.0)
+    assert bucket.consume(now=90.0 + retry_after)
 
     assert [bucket.consume(now=10_000.0) for _ in range(20)] == [True] * 20
     assert not bucket.consume(now=10_000.0)
+
+    # A correction back to the prior epoch cannot freeze the limiter until the
+    # erroneous future timestamp arrives again. Recovery is fail-closed for at
+    # most one refill window plus the next-token delay.
+    assert not bucket.consume(now=103.0)
+    corrected_retry = bucket.retry_after_seconds(now=103.0)
+    assert corrected_retry == pytest.approx(63.0)
+    assert bucket.consume(now=103.0 + corrected_retry)

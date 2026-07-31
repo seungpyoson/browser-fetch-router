@@ -82,19 +82,26 @@ class SentinelLock:
         path: Path,
         *,
         timeout_seconds: float | None = None,
+        deadline_monotonic: float | None = None,
     ) -> None:
         self.path = path
         self.timeout_seconds = timeout_seconds
+        self.deadline_monotonic = deadline_monotonic
         self._fd: int | None = None
 
     def __enter__(self) -> "SentinelLock":
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
         try:
-            if self.timeout_seconds is None:
+            if self.deadline_monotonic is not None:
+                deadline = self.deadline_monotonic
+            elif self.timeout_seconds is not None:
+                deadline = time.monotonic() + max(0.0, self.timeout_seconds)
+            else:
+                deadline = None
+            if deadline is None:
                 fcntl.flock(self._fd, fcntl.LOCK_EX)
             else:
-                deadline = time.monotonic() + max(0.0, self.timeout_seconds)
                 while True:
                     try:
                         fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)

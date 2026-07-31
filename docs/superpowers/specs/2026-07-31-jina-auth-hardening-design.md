@@ -290,10 +290,13 @@ The generic provider context carries only one piece of Jina authentication
 state: the boolean `ctx["allow_jina_auth"]`. It never carries `JINA_API_KEY`, an
 Authorization header, or another secret-derived value. On an authenticated
 cache miss, the routing layer retrieves and validates the credential through
-the shared boundary, keeps it in a Jina-only local variable, consumes the
-limiter token, and passes it to `fetch_jina` through an explicit
-provider-scoped credential argument. That argument is never forwarded to
-`_maybe_paid_fallback` or `fetch_parallel`.
+the shared boundary, keeps it in a Jina-only local variable, resolves and
+signature-preflights the provider-scoped Jina client, and retains that exact
+bound `get_text` callable before consuming the limiter token immediately before
+dispatch. It passes the credential and prepared callable to `fetch_jina`
+through explicit provider-scoped arguments. Neither argument is ever forwarded
+to `_maybe_paid_fallback` or `fetch_parallel`. Client-factory and signature
+incompatibility failures therefore consume no limiter capacity.
 
 HTTP-client injection is provider-scoped for the same reason. The legacy
 `read_web(http_client=...)` seam remains available for single-provider
@@ -323,12 +326,12 @@ The normative authenticated data flow is:
 
 ```text
 mode-specific cache lookup → shared Parallel-fallback cache lookup
-→ attempt the mode-specific in-flight lock and record whether it was acquired
+→ attempt the mode-specific in-flight lock under its best-effort deadline
 → recheck both caches
 → explicit auth guard
 → credential retrieval and validation into a Jina-only local
-→ cross-process bucket initialization and consumption
-→ resolve a Jina-scoped HTTP client → Jina dispatch
+→ resolve and signature-preflight a Jina-scoped HTTP client, retaining its bound call
+→ cross-process bucket initialization and consumption → Jina dispatch
 → on eligible fallback, attempt the shared fallback lock and record acquisition
 → recheck the shared cache
 → resolve a distinct Parallel-scoped client → Parallel dispatch
@@ -346,20 +349,20 @@ deadline share the post-lock cache recheck, so that path performs one Jina
 dispatch and one bucket consumption. If a waiter times out, duplicate dispatch
 and consumption are possible by explicit best-effort policy.
 
-The production wiring constructs
-`TokenBucket(state_dir() / "cost.db", "jina-reader-auth", capacity=20,
-refill_seconds=60)`. The SQLite primitive and a generic `jina-reader` bucket
-declaration exist today; the auth-specific identifier and production
-`read-web` wiring are new.
+The production wiring constructs `TokenBucket(state_dir() / "cost.db",
+"jina-reader-auth", ...)` from the single `PROVIDER_BUCKETS` declaration for
+that identifier (`capacity=20`, `refill_seconds=60`).
 
 All users of `cost.db` route cold initialization through one common initializer
 guarded by a sibling `SentinelLock`. The initializer creates the private
 directory, applies the `0o600` database hardening used by `CostLedger`, sets the
 SQLite busy timeout before WAL/schema work, and retries `SQLITE_BUSY` or
-`SQLITE_LOCKED` within one monotonic ten-second budget. That budget covers
-nonblocking acquisition of the initialization sentinel as well as all SQLite
-setup and retries. `SentinelLock` gains an optional bounded acquisition mode
-for this initializer; existing consumers keep their current default behavior.
+`SQLITE_LOCKED` within one absolute monotonic ten-second deadline. The same
+deadline is checked across private-directory setup, sentinel acquisition,
+connection setup, every blocking pragma/schema statement, permission
+hardening, and all retries; no stage starts a fresh relative budget.
+`SentinelLock` gains an optional absolute-deadline mode for this initializer;
+existing consumers keep their current default behavior.
 This serialization covers a genuinely absent database and concurrent
 `CostLedger`, `TokenBucket`, or other cost-store constructors; transaction-time
 bucket updates continue to use SQLite `BEGIN IMMEDIATE`.
@@ -376,9 +379,13 @@ across separate CLI processes. It is not a promise of at most 20 requests in
 every rolling 60-second interval. Local exhaustion returns `rate_limited` /
 `jina_local_rate_limited` with a retry hint and does not contact Jina. This is a
 burst guard, not a dollar or token-balance guarantee. It uses wall-clock time:
-backward movement is clamped to zero elapsed time, while a sufficiently large
-forward clock correction can restore at most one full burst. That residual is
-accepted for this local guard and must not be described as a spending cap.
+backward movement is clamped to zero elapsed time without refilling, and a
+future stored timestamp is clamped to at most one refill window beyond the
+corrected clock. Retry hints include that catch-up interval. A sufficiently
+large forward correction can restore at most one full burst; repeated calls at
+the same corrected instant cannot restore another. Distinct repeated clock
+corrections can each restore a burst, which is accepted for this local guard
+and must not be described as a spending cap.
 
 The Jina adapter calls the legacy anonymous client shape:
 
@@ -524,13 +531,17 @@ Implementation follows red-green-refactor. Regression tests cover:
 6. missing or malformed keys consuming neither a bucket token nor a network
    request, plus below-timeout concurrent same-mode/same-URL misses producing
    one authenticated dispatch and one token consumption and above-timeout
-   behavior remaining bounded without an exactly-once claim;
+   behavior remaining bounded without an exactly-once claim; client-factory or
+   authenticated signature-preflight failure also consuming no token; and the
+   exact bound call being dispatched without a second contract inspection;
 7. cross-process `jina-reader-auth` bucket sharing, burst/refill behavior,
-   retry hints, backward/forward clock behavior, private state-store
+   atomic concurrent spend admission, truthful retry hints, backward/forward
+   clock behavior including bounded recovery after correction, private state-store
    permissions, concurrent mixed `CostLedger`/`TokenBucket` cold start from an
-   absent database, a separate-process held-sentinel deadline, fail-closed
-   corrupt/read-only storage behavior, and a warm authenticated cache hit
-   succeeding without touching broken limiter storage;
+   absent database, one absolute deadline spanning sentinel plus SQLite setup,
+   a separate-process held-sentinel deadline, fail-closed corrupt/read-only
+   storage behavior, and a warm authenticated cache hit succeeding without
+   touching broken limiter storage;
 8. separate anonymous/authenticated `401`, truthful `403`, local-limit, and
    exact upstream `jina_rate_limited` handling; `jina_auth_required` points to
    `read-web` with the retry flag while `jina_login_wall` still points to
@@ -544,11 +555,14 @@ Implementation follows red-green-refactor. Regression tests cover:
     decode-budget-exhausting, delimiter-spanning, and userinfo Jina tokens with
     RFC-6750 punctuation in URL paths, query keys/values, fragments, and
     free-form tasks;
-11. synthetic request-bearing exceptions, warnings, results, and evidence
-    proving the credential and complete Authorization header never reach
-    stdout, stderr, or `audit.jsonl`;
-12. Authorization and Cookie stripping on scheme, host, and effective-port
-    changes, including `A → B → A`;
+11. synthetic request-bearing exceptions, argparse/usage errors, transport
+    warnings, results, evidence, and nested `code` fields proving the
+    credential and complete Authorization header never reach stdout, stderr,
+    caches, or `audit.jsonl`; only an exact allowlist of locally constructed
+    top-level protocol error codes bypasses Jina-shaped detection;
+12. Authorization, Cookie, and every current provider API-key header (including
+    `X-API-Key` and `X-Browser-Use-API-Key`) stripping on scheme, host, and
+    effective-port changes, including `A → B → A`;
 13. both flags together with Jina-to-Parallel fallback and proof that neither
     the Parallel context nor request receives any Jina credential or
     Authorization material; provider-scoped factory output has distinct
@@ -590,4 +604,9 @@ has already been validated.
 
 Roll out the default-anonymous CLI capability before enabling the registry
 change broadly. Before either draft PR is marked ready, synchronize its body
-with this design and require both repositories' checks to pass.
+with this design and require both repositories' checks to pass. Rollback is the
+reverse whenever the target router build has not independently proven the
+default-anonymous capability: first disable the registry exposure, refresh the
+generated environment, and restart or unset inherited agent environments; only
+then downgrade the router. Released pre-feature routers ignore `JINA_API_KEY`,
+but this conservative rule also covers custom or intermediate builds.

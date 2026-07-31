@@ -4,6 +4,7 @@ These exercise the pinning logic with a fake resolver and fake connector so
 they need no network. Live integration coverage is in the acceptance suite.
 """
 import io
+from urllib.parse import unquote
 
 import pytest
 
@@ -129,6 +130,26 @@ def test_strict_side_effect_blocks_before_request():
             side_effect_policy=SideEffectPolicy(strict=True),
         )
     assert called["connector"] is False
+
+
+def test_side_effect_warning_redacts_secret_shaped_url(capsys):
+    token = "jina_" + "A" * 24
+
+    def fake_resolver(host):
+        return [ResolvedTarget(hostname=host, ip="93.184.216.34", family="AF_INET")]
+
+    client = SafeHttpClient(
+        resolver=fake_resolver,
+        connector=lambda *_args, **_kwargs: _FakeSocket(_ok_response()),
+    )
+    response = client.get_text(
+        f"https://example.com/reset?token={token}",
+    )
+    captured = capsys.readouterr()
+
+    assert response.status_code == 200
+    assert token not in captured.err
+    assert "[redacted]" in unquote(captured.err)
 
 
 def test_redirect_to_private_blocks():
@@ -450,12 +471,20 @@ def test_cross_host_redirect_strips_authorization():
     client = SafeHttpClient(resolver=fake_resolver, connector=fake_connector)
     client.get_text(
         "https://example.com/start",
-        extra_headers={"Authorization": "Bearer secret-key"},
+        extra_headers={
+            "Authorization": "Bearer secret-key",
+            "X-API-Key": "synthetic-provider-key",
+            "X-Browser-Use-API-Key": "synthetic-browser-use-key",
+        },
     )
     # First request had Authorization.
     assert b"Authorization: Bearer secret-key" in captured["sends"][0]
+    assert b"X-API-Key: synthetic-provider-key" in captured["sends"][0]
+    assert b"X-Browser-Use-API-Key: synthetic-browser-use-key" in captured["sends"][0]
     # Second request (after cross-host redirect) must NOT.
     assert b"Authorization:" not in captured["sends"][1]
+    assert b"X-API-Key:" not in captured["sends"][1]
+    assert b"X-Browser-Use-API-Key:" not in captured["sends"][1]
 
 
 def _redirect_chain_requests(
@@ -501,6 +530,8 @@ def _redirect_chain_requests(
         extra_headers={
             "Authorization": "Bearer synthetic-secret",
             "Cookie": "session=synthetic",
+            "X-API-Key": "synthetic-provider-key",
+            "X-Browser-Use-API-Key": "synthetic-browser-use-key",
         },
     )
     return [b"".join(socket.sent) for socket in sockets]
@@ -544,9 +575,13 @@ def test_sensitive_headers_are_not_restored_on_a_to_b_to_a_redirect():
 
     assert b"Authorization:" in requests[0]
     assert b"Cookie:" in requests[0]
+    assert b"X-API-Key:" in requests[0]
+    assert b"X-Browser-Use-API-Key:" in requests[0]
     for request in requests[1:]:
         assert b"Authorization:" not in request
         assert b"Cookie:" not in request
+        assert b"X-API-Key:" not in request
+        assert b"X-Browser-Use-API-Key:" not in request
 
 
 def test_307_redirect_preserves_method_and_body():

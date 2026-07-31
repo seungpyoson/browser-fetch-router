@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Iterable
 from urllib.parse import parse_qsl, urlsplit
 
+from browser_fetch_router.audit import sanitize_audit_input
 from browser_fetch_router.url_safety import (
     ResolvedTarget,
     UnsafeUrl,
@@ -33,6 +34,15 @@ ACTION_PATH_PARTS = {
     "purge",
     "drop",
 }
+
+REDIRECT_SENSITIVE_HEADERS = frozenset({
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "x-api-key",
+    "x-browser-use-api-key",
+    "api-key",
+})
 TOKEN_QUERY_NAMES = {
     "token",
     "confirm",
@@ -411,8 +421,8 @@ class SafeHttpClient:
         Redirect handling:
         - 301, 302, 303 → coerce to GET and drop body (matches curl/browsers).
         - 307, 308 → preserve method and body.
-        - Any redirect → strip `Authorization` and `Cookie` on an origin
-          change (scheme, hostname, or effective port).
+        - Any redirect → strip authentication, cookie, and provider API-key
+          headers on an origin change (scheme, hostname, or effective port).
         - `follow_redirects=False` raises `UnsafeUrl("unexpected_redirect")`
           on any 3xx — used by the CDP transport, where a redirect from
           the user's browser is never legitimate and would be a server
@@ -483,7 +493,7 @@ class SafeHttpClient:
                 current_headers = {
                     k: v
                     for k, v in current_headers.items()
-                    if k.lower() not in {"authorization", "cookie"}
+                    if k.lower() not in REDIRECT_SENSITIVE_HEADERS
                 }
 
             # Method/body coercion per redirect status.
@@ -501,7 +511,10 @@ class SafeHttpClient:
         raise UnsafeUrl("redirect_hop_limit")
 
     def _warn_stderr(self, code: str, url: str) -> None:
-        print(f"[bfr] warning: {code} for {url}", file=sys.stderr)
+        print(
+            f"[bfr] warning: {code} for {sanitize_audit_input(url)}",
+            file=sys.stderr,
+        )
 
     def _do_one_request(
         self,

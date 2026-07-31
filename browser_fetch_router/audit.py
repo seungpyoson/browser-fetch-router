@@ -79,6 +79,28 @@ SECRET_TEXT_PATTERNS = [
 REDACTED = "[redacted]"
 _MAX_DECODE_PASSES = 8
 
+# Only these locally constructed machine codes may bypass Jina-shaped secret
+# detection, and only at the envelope's exact ``error.code`` path. A generic
+# nested field named ``code`` is provider/result data and must be scrubbed.
+_TRUSTED_JINA_ERROR_CODES = frozenset({
+    "jina_access_or_quota_denied",
+    "jina_auth_failed",
+    "jina_auth_required",
+    "jina_blocked_signal",
+    "jina_http_client_incompatible",
+    "jina_http_client_internal_error",
+    "jina_http_error",
+    "jina_key_malformed",
+    "jina_key_missing",
+    "jina_limiter_unavailable",
+    "jina_local_rate_limited",
+    "jina_login_wall",
+    "jina_low_quality",
+    "jina_not_found",
+    "jina_rate_limited",
+    "jina_request_failed",
+})
+
 
 def _decoded_views(
     value: str,
@@ -261,6 +283,7 @@ def sanitize_output_payload(
     value: Any,
     *,
     field_name: str | None = None,
+    _field_path: tuple[str, ...] = (),
 ) -> Any:
     """Redact credential-shaped strings before results reach caches or stdout.
 
@@ -269,11 +292,13 @@ def sanitize_output_payload(
     a match or exhausts its decode budget.
     """
     if isinstance(value, str):
-        # Error codes are trusted protocol identifiers (for example,
-        # ``jina_local_rate_limited``), not provider-supplied prose. Their
-        # public ``jina_`` prefix intentionally overlaps the conservative
-        # credential detector.
-        if field_name == "code":
+        # Known, locally constructed top-level error codes are protocol
+        # identifiers, not provider prose. No other ``code`` field gets this
+        # exemption because evidence and future nested results are untrusted.
+        if (
+            _field_path == ("error", "code")
+            and value in _TRUSTED_JINA_ERROR_CODES
+        ):
             return value
         is_url_field = (
             field_name == "url"
@@ -291,12 +316,19 @@ def sanitize_output_payload(
             sanitized[safe_key] = sanitize_output_payload(
                 item,
                 field_name=child_field,
+                _field_path=(*_field_path, child_field or ""),
             )
         return sanitized
     if isinstance(value, list):
-        return [sanitize_output_payload(item) for item in value]
+        return [
+            sanitize_output_payload(item, _field_path=_field_path)
+            for item in value
+        ]
     if isinstance(value, tuple):
-        return tuple(sanitize_output_payload(item) for item in value)
+        return tuple(
+            sanitize_output_payload(item, _field_path=_field_path)
+            for item in value
+        )
     return value
 
 

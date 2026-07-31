@@ -263,7 +263,12 @@ class JsonArgumentParser(argparse.ArgumentParser):
             status="usage_error",
             error={"code": "usage_error", "message": message},
         )
-        print(json.dumps(payload, sort_keys=True))
+        serialized, payload = _serialize_or_internal_error(
+            payload,
+            "unknown",
+            None,
+        )
+        print(serialized)
         _emit_audit("unknown", url=None, task=None, payload=payload)
         raise SystemExit(STATUS_EXIT_CODES["usage_error"])
 
@@ -274,7 +279,8 @@ def _usage_error(command: str, message: str) -> int:
         status="usage_error",
         error={"code": "usage_error", "message": message},
     )
-    print(json.dumps(payload, sort_keys=True))
+    serialized, payload = _serialize_or_internal_error(payload, command, None)
+    print(serialized)
     _emit_audit(command, url=None, task=None, payload=payload)
     return STATUS_EXIT_CODES["usage_error"]
 

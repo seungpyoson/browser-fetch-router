@@ -3,7 +3,11 @@ from urllib.parse import quote, unquote
 
 import pytest
 
-from browser_fetch_router.audit import REDACTED, sanitize_audit_input
+from browser_fetch_router.audit import (
+    REDACTED,
+    sanitize_audit_input,
+    sanitize_output_payload,
+)
 
 SYNTHETIC_JINA_TOKEN = "jina_" + "Ab9-._~+/" * 3 + "==="
 
@@ -211,6 +215,20 @@ def test_cli_success_payload_is_secret_free_everywhere(
     for output in (captured.out, captured.err, audit_text):
         _assert_not_recoverable(output, SYNTHETIC_JINA_TOKEN)
         _assert_not_recoverable(output, authorization)
+
+
+def test_output_payload_only_exempts_known_protocol_error_codes():
+    payload = sanitize_output_payload(
+        {
+            "error": {"code": "jina_auth_required"},
+            "future_error": {"code": SYNTHETIC_JINA_TOKEN},
+            "evidence": {"code": SYNTHETIC_JINA_TOKEN},
+        }
+    )
+
+    assert payload["error"]["code"] == "jina_auth_required"
+    assert payload["future_error"]["code"] == REDACTED
+    assert payload["evidence"]["code"] == REDACTED
 
 
 def test_url_with_only_path_question_mark_in_text_handled():

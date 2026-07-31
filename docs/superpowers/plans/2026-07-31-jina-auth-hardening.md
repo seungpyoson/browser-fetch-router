@@ -452,9 +452,11 @@ Add corrupt/read-only initialization tests that raise the new static cost-store 
 Add auth-bucket semantics tests for provider ID `jina-reader-auth`: two
 independent instances share state; the first 20 same-time consumes succeed and
 the 21st fails; one token refills after three seconds; backward wall-clock
-movement refills nothing; a large forward correction restores no more than the
-20-token capacity; and `retry_after_seconds()` reports the next continuous
-refill without claiming a rolling-window ceiling.
+movement refills nothing; recovery from a future timestamp is fail-closed for
+at most one refill window and produces an actionable retry hint; a large
+forward correction restores no more than the 20-token capacity at one instant;
+and `retry_after_seconds()` reports the next continuous refill without claiming
+a rolling-window ceiling or spending cap.
 
 - [ ] **Step 3: Verify RED**
 
@@ -632,8 +634,9 @@ For the Jina route only:
 
 ```text
 mode cache → shared fallback cache → attempt mode lock → recheck both
-→ if authenticated: retrieve/validate key → initialize/consume bucket
-→ resolve Jina client → call fetch_jina with explicit credential
+→ if authenticated: retrieve/validate key → resolve/signature-preflight Jina client
+  and retain the exact bound call → initialize/consume bucket
+→ call fetch_jina with the explicit credential and prepared bound call
 → shape/write a Jina result to the mode namespace, or a successful Parallel
   result to the shared fallback namespace
 → release acquired mode lock
@@ -654,7 +657,9 @@ and side-effect policy; it may not contain a client, credential, Authorization
 header, or secret-derived value. Before fallback, reject identical explicitly
 resolved Jina and Parallel client objects with the static isolation error.
 
-Inspect and retain the boolean from `InflightLock.acquire()`. Release only closes/unlocks resources; do not pretend a timed-out caller owns a critical section.
+Mode-lock timeout follows the documented best-effort policy and proceeds after
+the post-attempt cache recheck. `release()` only closes or unlocks the caller's
+own descriptor; it cannot release another process's lock.
 
 - [ ] **Step 7: Verify GREEN**
 
@@ -772,7 +777,10 @@ Add tests for:
 - `https://a.example:8443 -> https://a.example:443` using a test path that permits both ports;
 - `A -> B -> A`.
 
-For each origin change, capture raw outbound requests and assert both `Authorization` and `Cookie` disappear before the changed-origin hop. In `A -> B -> A`, assert they remain absent on the return hop.
+For each origin change, capture raw outbound requests and assert
+`Authorization`, `Cookie`, and every current provider-key header (`X-API-Key`,
+`X-Browser-Use-API-Key`, and `Api-Key`) disappear before the changed-origin
+hop. In `A -> B -> A`, assert they remain absent on the return hop.
 
 - [ ] **Step 2: Verify RED**
 
@@ -1265,6 +1273,7 @@ PR #68 must say:
 - `--allow-paid` remains Parallel-only;
 - cache, limiter, redirect, redaction, diagnostics, and client-isolation hardening are included;
 - no real credential is stored in the router.
+- rollout and reverse-rollback ordering are explicit.
 
 PR #887 must say:
 
@@ -1272,6 +1281,7 @@ PR #887 must say:
 - the Development-vault reference is resolved by the existing loader;
 - both literal-inventory surfaces were updated;
 - router capability must roll out before registry enablement.
+- rollback disables registry exposure and refreshes inherited environments before any unverified router downgrade.
 
 - [ ] **Step 8: Request final code review**
 

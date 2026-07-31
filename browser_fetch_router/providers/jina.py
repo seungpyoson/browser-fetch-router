@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+from collections.abc import Callable
 from typing import Any
 
 from browser_fetch_router.env_allowlist import validate_provider_credential
@@ -15,12 +16,36 @@ def reader_url(url: str) -> str:
     return f"https://r.jina.ai/{url}"
 
 
+def prepare_authenticated_client(
+    http_client: object | None = None,
+) -> tuple[object, Callable[..., Any]] | None:
+    """Return a client and its bound authenticated call, or ``None``.
+
+    This check has no network side effects and intentionally needs no
+    credential. Routing calls it before consuming authenticated burst capacity;
+    direct adapter calls reuse it so both entry points enforce the same client
+    contract.
+    """
+    client = http_client or SafeHttpClient()
+    try:
+        call = client.get_text
+        inspect.signature(call).bind(
+            "https://r.jina.ai/https://example.invalid/",
+            max_bytes=10_000_000,
+            extra_headers={},
+        )
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return client, call
+
+
 def fetch(
     url: str,
     ctx: dict[str, Any],
     *,
     credential: str | None = None,
     http_client: object | None = None,
+    _authenticated_get_text: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     client = http_client or SafeHttpClient()
     target = reader_url(url)
@@ -50,26 +75,23 @@ def fetch(
                         "message": "JINA_API_KEY is malformed",
                     },
                 )
+            call = _authenticated_get_text
+            if call is None:
+                prepared_client = prepare_authenticated_client(client)
+                if prepared_client is None:
+                    return _result(
+                        "tool_setup_failed",
+                        url=target,
+                        error={
+                            "code": "jina_http_client_incompatible",
+                            "message": (
+                                "Configured HTTP client cannot make authenticated "
+                                "Jina requests"
+                            ),
+                        },
+                    )
+                client, call = prepared_client
             headers = {"Authorization": f"Bearer {credential}"}
-            call = client.get_text
-            try:
-                inspect.signature(call).bind(
-                    target,
-                    max_bytes=10_000_000,
-                    extra_headers=headers,
-                )
-            except (TypeError, ValueError):
-                return _result(
-                    "tool_setup_failed",
-                    url=target,
-                    error={
-                        "code": "jina_http_client_incompatible",
-                        "message": (
-                            "Configured HTTP client cannot make authenticated "
-                            "Jina requests"
-                        ),
-                    },
-                )
             try:
                 response = call(
                     target,

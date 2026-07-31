@@ -736,6 +736,9 @@ def test_jina_auth_contract_is_agent_neutral_across_all_runtime_surfaces():
     )
     surfaces = {
         "README": (repo / "README.md").read_text(encoding="utf-8"),
+        "plugin skill": (
+            repo / "skills" / "read-web" / "SKILL.md"
+        ).read_text(encoding="utf-8"),
         "read-web contract": (
             repo / "docs" / "browser-fetch-router-read-web-contract.md"
         ).read_text(encoding="utf-8"),

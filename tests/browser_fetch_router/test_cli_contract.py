@@ -9,6 +9,7 @@ import pytest
 from browser_fetch_router.cli import normalize_argv
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
+_SYNTHETIC_JINA_KEY = "jina_" + "A" * 24
 
 
 def subprocess_env():
@@ -215,6 +216,36 @@ def test_invalid_flag_is_structured_usage_error():
     payload = json.loads(result.stdout)
     assert payload["status"] == "usage_error"
     assert payload["error"]["code"] == "usage_error"
+
+
+def test_argparse_usage_error_redacts_secret_shaped_argument():
+    result = run_cli(
+        "read-web",
+        "https://example.com/",
+        "--invalid-flag",
+        _SYNTHETIC_JINA_KEY,
+    )
+
+    assert result.returncode == 64
+    payload = json.loads(result.stdout)
+    assert payload["status"] == "usage_error"
+    assert _SYNTHETIC_JINA_KEY not in result.stdout
+    assert "[redacted]" in payload["error"]["message"]
+
+
+def test_internal_usage_error_redacts_secret_shaped_message(capsys):
+    from browser_fetch_router import cli
+
+    exit_code = cli._usage_error(
+        "read-web",
+        f"invalid value {_SYNTHETIC_JINA_KEY}",
+    )
+    captured = capsys.readouterr()
+
+    assert exit_code == 64
+    payload = json.loads(captured.out)
+    assert _SYNTHETIC_JINA_KEY not in captured.out
+    assert "[redacted]" in payload["error"]["message"]
 
 
 def test_alias_invocation_prepends_subcommand():

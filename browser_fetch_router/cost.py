@@ -23,7 +23,7 @@ from browser_fetch_router.paths import (
 PROVIDER_BUCKETS: dict[str, dict[str, float]] = {
     "fxtwitter": {"capacity": 30, "refill_seconds": 60},
     "reddit-json": {"capacity": 1, "refill_seconds": 2},
-    "jina-reader": {"capacity": 20, "refill_seconds": 60},
+    "jina-reader-auth": {"capacity": 20, "refill_seconds": 60},
     "parallel": {"capacity": 10, "refill_seconds": 60},
 }
 
@@ -31,10 +31,70 @@ CIRCUIT_BREAKER_THRESHOLD = 3
 CIRCUIT_BREAKER_OPEN_SECONDS = 300
 COST_STORE_INIT_TIMEOUT_SECONDS = 10.0
 
+_COST_SCHEMA_STATEMENTS = (
+    """
+    CREATE TABLE IF NOT EXISTS costs (
+        audit_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        day TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        estimated_cost_usd REAL NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS costs_session ON costs(session_id)",
+    "CREATE INDEX IF NOT EXISTS costs_day ON costs(day)",
+    """
+    CREATE TABLE IF NOT EXISTS token_buckets (
+        provider TEXT PRIMARY KEY,
+        tokens REAL NOT NULL,
+        updated_at REAL NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS circuit_breakers (
+        session_id TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        consecutive_failures INTEGER NOT NULL,
+        opened_until REAL,
+        PRIMARY KEY (session_id, provider)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS paid_disabled_sessions (
+        session_id TEXT PRIMARY KEY,
+        reason TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """,
+)
+
 
 class CostStoreUnavailable(RuntimeError):
     def __init__(self) -> None:
         super().__init__("cost_store_unavailable")
+
+
+def _remaining_seconds(
+    deadline_monotonic: float | None,
+    fallback_seconds: float,
+) -> float:
+    if deadline_monotonic is None:
+        return max(0.001, fallback_seconds)
+    remaining = deadline_monotonic - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("cost_store_init_timeout")
+    return remaining
+
+
+def _set_busy_timeout(
+    conn: sqlite3.Connection,
+    *,
+    deadline_monotonic: float | None,
+    fallback_seconds: float,
+) -> None:
+    remaining = _remaining_seconds(deadline_monotonic, fallback_seconds)
+    conn.execute(f"PRAGMA busy_timeout={max(1, int(remaining * 1000))}")
 
 
 @contextmanager
@@ -42,6 +102,7 @@ def _connect(
     path: Path,
     *,
     timeout_seconds: float = COST_STORE_INIT_TIMEOUT_SECONDS,
+    deadline_monotonic: float | None = None,
 ) -> Iterator[sqlite3.Connection]:
     """Yield a sqlite3 connection that is GUARANTEED to close on context exit.
 
@@ -53,56 +114,43 @@ def _connect(
     Callers manage their own transactions via explicit `BEGIN IMMEDIATE` /
     `COMMIT` SQL since `isolation_level=None` is set.
     """
-    timeout_seconds = max(0.001, timeout_seconds)
+    timeout_seconds = _remaining_seconds(deadline_monotonic, timeout_seconds)
     conn = sqlite3.connect(
         path,
         timeout=timeout_seconds,
         isolation_level=None,
     )
     try:
-        conn.execute(f"PRAGMA busy_timeout={max(1, int(timeout_seconds * 1000))}")
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
+        for statement in (
+            "PRAGMA journal_mode=WAL",
+            "PRAGMA synchronous=NORMAL",
+        ):
+            _set_busy_timeout(
+                conn,
+                deadline_monotonic=deadline_monotonic,
+                fallback_seconds=timeout_seconds,
+            )
+            conn.execute(statement)
+            _remaining_seconds(deadline_monotonic, timeout_seconds)
         yield conn
     finally:
         conn.close()
 
 
-def _ensure_schema(conn: sqlite3.Connection) -> None:
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS costs (
-            audit_id TEXT PRIMARY KEY,
-            session_id TEXT NOT NULL,
-            day TEXT NOT NULL,
-            provider TEXT NOT NULL,
-            estimated_cost_usd REAL NOT NULL,
-            created_at TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS costs_session ON costs(session_id);
-        CREATE INDEX IF NOT EXISTS costs_day ON costs(day);
-
-        CREATE TABLE IF NOT EXISTS token_buckets (
-            provider TEXT PRIMARY KEY,
-            tokens REAL NOT NULL,
-            updated_at REAL NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS circuit_breakers (
-            session_id TEXT NOT NULL,
-            provider TEXT NOT NULL,
-            consecutive_failures INTEGER NOT NULL,
-            opened_until REAL,
-            PRIMARY KEY (session_id, provider)
-        );
-
-        CREATE TABLE IF NOT EXISTS paid_disabled_sessions (
-            session_id TEXT PRIMARY KEY,
-            reason TEXT NOT NULL,
-            created_at TEXT NOT NULL
-        );
-        """
-    )
+def _ensure_schema(
+    conn: sqlite3.Connection,
+    *,
+    timeout_seconds: float = COST_STORE_INIT_TIMEOUT_SECONDS,
+    deadline_monotonic: float | None = None,
+) -> None:
+    for statement in _COST_SCHEMA_STATEMENTS:
+        _set_busy_timeout(
+            conn,
+            deadline_monotonic=deadline_monotonic,
+            fallback_seconds=timeout_seconds,
+        )
+        conn.execute(statement)
+        _remaining_seconds(deadline_monotonic, timeout_seconds)
 
 
 def _is_retryable_sqlite_error(exc: sqlite3.Error) -> bool:
@@ -120,19 +168,25 @@ def _initialize_cost_store(
     deadline = time.monotonic() + timeout_seconds
     try:
         ensure_private_dir(path.parent)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("cost_store_init_timeout")
+        _remaining_seconds(deadline, timeout_seconds)
         sentinel = path.with_name(f".{path.name}.init.lock")
-        with SentinelLock(sentinel, timeout_seconds=remaining):
+        with SentinelLock(sentinel, deadline_monotonic=deadline):
             while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("cost_store_init_timeout")
+                remaining = _remaining_seconds(deadline, timeout_seconds)
                 try:
-                    with _connect(path, timeout_seconds=remaining) as conn:
-                        _ensure_schema(conn)
+                    with _connect(
+                        path,
+                        timeout_seconds=remaining,
+                        deadline_monotonic=deadline,
+                    ) as conn:
+                        _ensure_schema(
+                            conn,
+                            timeout_seconds=remaining,
+                            deadline_monotonic=deadline,
+                        )
+                    _remaining_seconds(deadline, timeout_seconds)
                     os.chmod(path, 0o600)
+                    _remaining_seconds(deadline, timeout_seconds)
                     return
                 except sqlite3.Error as exc:
                     remaining = deadline - time.monotonic()
@@ -378,6 +432,13 @@ class TokenBucket:
                 else:
                     tokens, updated_at = float(row[0]), float(row[1])
                 elapsed = max(0.0, now - updated_at)
+                # Keep ordinary backward corrections from refilling, but do
+                # not preserve a bad future timestamp beyond one refill
+                # window after the wall clock is corrected.
+                effective_now = min(
+                    max(now, updated_at),
+                    now + self.refill_seconds,
+                )
                 tokens = min(
                     self.capacity,
                     tokens + elapsed * self.capacity / self.refill_seconds,
@@ -387,7 +448,7 @@ class TokenBucket:
                     conn.execute(
                         "INSERT INTO token_buckets(provider, tokens, updated_at) VALUES (?, ?, ?) "
                         "ON CONFLICT(provider) DO UPDATE SET tokens=excluded.tokens, updated_at=excluded.updated_at",
-                        (self.provider, tokens, now),
+                        (self.provider, tokens, effective_now),
                     )
                     conn.execute("COMMIT")
                     return True
@@ -395,7 +456,7 @@ class TokenBucket:
                 conn.execute(
                     "INSERT INTO token_buckets(provider, tokens, updated_at) VALUES (?, ?, ?) "
                     "ON CONFLICT(provider) DO UPDATE SET tokens=excluded.tokens, updated_at=excluded.updated_at",
-                    (self.provider, tokens, now),
+                    (self.provider, tokens, effective_now),
                 )
                 conn.execute("COMMIT")
                 return False
@@ -406,21 +467,40 @@ class TokenBucket:
         now = now if now is not None else time.time()
         try:
             with _connect(self.path) as conn:
+                conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute(
                     "SELECT tokens, updated_at FROM token_buckets WHERE provider = ?",
                     (self.provider,),
                 ).fetchone()
+                if row is None:
+                    conn.execute("COMMIT")
+                    return 0.0
+                tokens, updated_at = float(row[0]), float(row[1])
+                elapsed = max(0.0, now - updated_at)
+                effective_now = min(
+                    max(now, updated_at),
+                    now + self.refill_seconds,
+                )
+                tokens = min(
+                    self.capacity,
+                    tokens + elapsed * self.capacity / self.refill_seconds,
+                )
+                # Normalize a corrected future timestamp here too, so this
+                # method's retry delay is actionable even when it is the first
+                # bucket operation after the correction.
+                conn.execute(
+                    "INSERT INTO token_buckets(provider, tokens, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(provider) DO UPDATE SET tokens=excluded.tokens, updated_at=excluded.updated_at",
+                    (self.provider, tokens, effective_now),
+                )
+                conn.execute("COMMIT")
         except (OSError, sqlite3.Error):
             raise CostStoreUnavailable() from None
-        if row is None:
-            return 0.0
-        tokens, updated_at = float(row[0]), float(row[1])
-        elapsed = max(0.0, now - updated_at)
-        tokens = min(self.capacity, tokens + elapsed * self.capacity / self.refill_seconds)
         if tokens >= 1.0:
             return 0.0
+        clock_catchup = max(0.0, effective_now - now)
         deficit = 1.0 - tokens
-        return deficit * self.refill_seconds / self.capacity
+        return clock_catchup + deficit * self.refill_seconds / self.capacity
 
 
 class CircuitBreaker:
