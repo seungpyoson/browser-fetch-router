@@ -413,6 +413,59 @@ def test_token_bucket_storage_failures_use_static_unavailable_error(
         getattr(bucket, operation)(now=100.0)
 
 
+@pytest.mark.parametrize("operation", ["consume", "retry_after_seconds"])
+@pytest.mark.parametrize(
+    ("column", "bad_value"),
+    [
+        ("tokens", "not-a-number"),
+        ("tokens", None),
+        ("tokens", float("nan")),
+        ("tokens", float("inf")),
+        ("tokens", float("-inf")),
+        ("tokens", -0.01),
+        ("tokens", 20.01),
+        ("updated_at", "not-a-number"),
+        ("updated_at", None),
+        ("updated_at", float("nan")),
+        ("updated_at", float("inf")),
+        ("updated_at", float("-inf")),
+    ],
+)
+def test_token_bucket_rejects_invalid_logical_rows(
+    tmp_path,
+    operation,
+    column,
+    bad_value,
+):
+    from browser_fetch_router import cost
+
+    db_path = tmp_path / "cost.db"
+    with sqlite3.connect(db_path) as connection:
+        connection.execute(
+            "CREATE TABLE token_buckets(provider TEXT PRIMARY KEY, tokens, updated_at)"
+        )
+        values = {
+            "provider": "jina-reader-auth",
+            "tokens": 0.0,
+            "updated_at": 100.0,
+        }
+        values[column] = bad_value
+        connection.execute(
+            "INSERT INTO token_buckets(provider, tokens, updated_at) VALUES (?, ?, ?)",
+            (values["provider"], values["tokens"], values["updated_at"]),
+        )
+
+    bucket = cost.TokenBucket(
+        db_path,
+        "jina-reader-auth",
+        capacity=20,
+        refill_seconds=60,
+    )
+
+    with pytest.raises(cost.CostStoreUnavailable, match=r"\Acost_store_unavailable\Z"):
+        getattr(bucket, operation)(now=100.0)
+
+
 def test_jina_auth_bucket_shares_state_and_refills_continuously(tmp_path):
     from browser_fetch_router.cost import TokenBucket
 

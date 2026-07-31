@@ -23,7 +23,8 @@ Prove that the real user-facing `browser-fetch-router` command resolves to the r
 
 If schema defaults, command behavior, adapter text, or package location do not
 match the reviewed branch, verification must fail with
-`stale_global_install` and a `pipx install --force .` reinstall instruction.
+`stale_global_install` and a `pipx install --force "$checkout_root"` reinstall
+instruction using a captured absolute reviewed-checkout path.
 
 ## Acceptance Commands
 
@@ -32,6 +33,8 @@ command -v browser-fetch-router
 browser-fetch-router --help
 browser-fetch-router schema --json
 browser-fetch-router doctor --json
+checkout_root="/absolute/path/to/reviewed-browser-fetch-router"
+cd "$checkout_root"
 external_bfr_shim="$(command -v browser-fetch-router)"
 python3 -m browser_fetch_router doctor --global-install --global-shim "$external_bfr_shim" --json
 browser-fetch-router read-web https://example.com --json --no-cache

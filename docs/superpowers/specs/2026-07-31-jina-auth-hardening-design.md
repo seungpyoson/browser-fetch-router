@@ -367,11 +367,12 @@ This serialization covers a genuinely absent database and concurrent
 `CostLedger`, `TokenBucket`, or other cost-store constructors; transaction-time
 bucket updates continue to use SQLite `BEGIN IMMEDIATE`.
 
-Limiter initialization, read, or write failure is fail-closed for authenticated
-Jina: return `tool_setup_failed` / `jina_limiter_unavailable` with a static,
-secret-free message and do not contact Jina. Exhausting the sentinel or SQLite
-portion of the common deadline is the same fail-closed outcome. Anonymous
-routing remains unaffected.
+Limiter initialization, read, write, or persisted-state validation failure is
+fail-closed for authenticated Jina: non-numeric, null, non-finite, negative, or
+over-capacity bucket rows return `tool_setup_failed` /
+`jina_limiter_unavailable` with a static, secret-free message and do not contact
+Jina. Exhausting the sentinel or SQLite portion of the common deadline is the
+same fail-closed outcome. Anonymous routing remains unaffected.
 
 This is a continuous-refill token bucket: it permits an initial burst of up to
 20 authenticated requests, then restores one token every three seconds, shared
@@ -425,19 +426,21 @@ headers.
 
 ## Redirect Containment
 
-Authorization and Cookie headers are origin-bound. `SafeHttpClient` compares
-the full normalized origin tuple:
+Authorization, proxy authorization, cookie, and provider API-key headers are
+origin-bound. `SafeHttpClient` compares the full normalized origin tuple:
 
 ```text
 (scheme, hostname, effective_port)
 ```
 
-It strips both headers before following any redirect whose tuple differs. This
-includes host changes, port changes, and an HTTPS-to-HTTP downgrade on the same
-host. The existing URL-safety policy still blocks downgrades by default; the
-header rule remains necessary when an operator explicitly enables the
-downgrade override. Comparison is previous hop to next hop, and stripped
-headers are never restored later in the chain, including an `A → B → A`
+It strips `Authorization`, `Proxy-Authorization`, `Cookie`, `X-API-Key`,
+`X-Browser-Use-API-Key`, and `Api-Key` before following any redirect whose tuple
+differs. This includes host changes, port changes, and an HTTPS-to-HTTP
+downgrade on the same host. The existing URL-safety policy still blocks
+downgrades by default; the header rule remains necessary when an operator
+explicitly enables the downgrade override. Comparison is previous hop to next
+hop, and stripped headers are never restored later in the chain, including an
+`A → B → A`
 redirect. The Jina adapter itself constructs only an HTTPS `r.jina.ai` target.
 
 ## Audit Redaction
@@ -560,8 +563,8 @@ Implementation follows red-green-refactor. Regression tests cover:
     credential and complete Authorization header never reach stdout, stderr,
     caches, or `audit.jsonl`; only an exact allowlist of locally constructed
     top-level protocol error codes bypasses Jina-shaped detection;
-12. Authorization, Cookie, and every current provider API-key header (including
-    `X-API-Key` and `X-Browser-Use-API-Key`) stripping on scheme, host, and
+12. `Authorization`, `Proxy-Authorization`, `Cookie`, `X-API-Key`,
+    `X-Browser-Use-API-Key`, and `Api-Key` stripping on scheme, host, and
     effective-port changes, including `A → B → A`;
 13. both flags together with Jina-to-Parallel fallback and proof that neither
     the Parallel context nor request receives any Jina credential or

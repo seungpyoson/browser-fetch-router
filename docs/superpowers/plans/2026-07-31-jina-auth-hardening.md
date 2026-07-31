@@ -481,12 +481,14 @@ The initializer must:
 5. retry only `SQLITE_BUSY` and `SQLITE_LOCKED` while budget remains;
 6. create the shared schema once;
 7. chmod the database to `0o600`;
-8. convert timeout/storage failures to a static `CostStoreUnavailable`.
+8. convert timeout, storage, and logically invalid persisted-row failures to a
+   static `CostStoreUnavailable`.
 
 Constructors must call the common initializer rather than repeating `mkdir` plus `_ensure_schema`.
 `TokenBucket.consume()` and `retry_after_seconds()` must translate SQLite
-storage failures to the same static exception while preserving parameter
-validation as `ValueError`.
+storage failures and non-numeric, null, non-finite, negative, or over-capacity
+persisted bucket values to the same static exception while preserving
+constructor parameter validation as `ValueError`.
 
 - [ ] **Step 6: Verify GREEN**
 
@@ -778,9 +780,10 @@ Add tests for:
 - `A -> B -> A`.
 
 For each origin change, capture raw outbound requests and assert
-`Authorization`, `Cookie`, and every current provider-key header (`X-API-Key`,
-`X-Browser-Use-API-Key`, and `Api-Key`) disappear before the changed-origin
-hop. In `A -> B -> A`, assert they remain absent on the return hop.
+`Authorization`, `Proxy-Authorization`, `Cookie`, and every current
+provider-key header (`X-API-Key`, `X-Browser-Use-API-Key`, and `Api-Key`)
+disappear before the changed-origin hop. In `A -> B -> A`, assert they remain
+absent on the return hop.
 
 - [ ] **Step 2: Verify RED**
 

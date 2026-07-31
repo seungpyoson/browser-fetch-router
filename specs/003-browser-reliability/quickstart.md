@@ -128,7 +128,7 @@ pipx install --force "$checkout_root"
 
 ## Latest Local Verification Evidence
 
-- `python3 -m pytest tests/browser_fetch_router -q -p no:cacheprovider` -> `881 passed`
+- `python3 -m pytest tests/browser_fetch_router -q -p no:cacheprovider` -> `909 passed`
 - `git diff --check` -> clean
 - Tracked-file contributor-path sweep -> no matches
 - Outside-repo temporary virtualenv install -> `pip install .`, `browser-fetch-router --help`, `browser-fetch-router schema --json`, and candidate-vs-explicit-shim verification passed

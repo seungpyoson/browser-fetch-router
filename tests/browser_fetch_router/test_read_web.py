@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import threading
 import time
 from urllib.parse import quote, unquote
@@ -650,10 +651,18 @@ def test_local_jina_limiter_contract_and_retry_hint(monkeypatch, tmp_path):
         "fetch_jina",
         lambda *_args, **_kwargs: pytest.fail("rate-limited request reached Jina"),
     )
+    monkeypatch.setattr(
+        module,
+        "fetch_parallel",
+        lambda *_args, **_kwargs: pytest.fail(
+            "local Jina limiting reached paid fallback"
+        ),
+    )
 
     result = module.read_web(
         "https://example.com/article",
         allow_jina_auth=True,
+        allow_paid=True,
         no_cache=True,
     )
 
@@ -691,6 +700,53 @@ def test_limiter_storage_failure_is_static_and_skips_jina(monkeypatch, tmp_path)
         "fetch_jina",
         lambda *_args, **_kwargs: pytest.fail("broken limiter reached Jina"),
     )
+
+    result = module.read_web(
+        "https://example.com/article",
+        allow_jina_auth=True,
+        no_cache=True,
+    )
+
+    assert result["status"] == "tool_setup_failed"
+    assert result["error"] == {
+        "code": "jina_limiter_unavailable",
+        "message": "Authenticated Jina rate limiter is unavailable",
+    }
+
+
+def test_invalid_limiter_row_fails_closed_before_jina_dispatch(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    from browser_fetch_router import read_web as module
+    from browser_fetch_router.cost import TokenBucket
+    from browser_fetch_router.paths import state_dir
+
+    monkeypatch.setattr(
+        module,
+        "provider_credential_state",
+        lambda _env_var: "configured",
+    )
+    monkeypatch.setattr(
+        module,
+        "provider_credential",
+        lambda _env_var: SYNTHETIC_JINA_KEY,
+    )
+    monkeypatch.setattr(
+        module,
+        "fetch_jina",
+        lambda *_args, **_kwargs: pytest.fail("invalid limiter state reached Jina"),
+    )
+    db_path = state_dir() / "cost.db"
+    TokenBucket(
+        db_path,
+        "jina-reader-auth",
+        capacity=20,
+        refill_seconds=60,
+    )
+    with sqlite3.connect(db_path) as connection:
+        connection.execute(
+            "INSERT INTO token_buckets(provider, tokens, updated_at) VALUES (?, ?, ?)",
+            ("jina-reader-auth", "not-a-number", 100.0),
+        )
 
     result = module.read_web(
         "https://example.com/article",
@@ -1132,6 +1188,47 @@ def test_shared_fallback_lock_timeout_proceeds_best_effort(monkeypatch, tmp_path
     assert result["status"] == "ok"
     assert shared_key in [key for key, _timeout in acquired]
     assert len(parallel_calls) == 1
+
+
+def test_mode_lock_timeout_proceeds_and_caches_best_effort(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    from browser_fetch_router import read_web as module
+
+    calls = []
+
+    class TimedOutLock:
+        def __init__(self, _root, _key):
+            pass
+
+        def acquire(self, *, timeout_seconds=5.0):
+            assert timeout_seconds == 5.0
+            return False
+
+        def release(self):
+            pass
+
+    def fake_jina(*_args, **_kwargs):
+        calls.append("jina")
+        return {
+            "status": "ok",
+            "provider": "jina-reader",
+            "route": "jina-reader",
+            "content_markdown": "best-effort content",
+            "evidence": {},
+            "error": None,
+        }
+
+    monkeypatch.setattr(module, "InflightLock", TimedOutLock)
+    monkeypatch.setattr(module, "fetch_jina", fake_jina)
+
+    first = module.read_web("https://example.com/mode-timeout")
+    second = module.read_web("https://example.com/mode-timeout")
+
+    assert first["status"] == "ok"
+    assert first["evidence"]["cached"] is False
+    assert second["status"] == "ok"
+    assert second["evidence"]["cached"] is True
+    assert calls == ["jina"]
 
 
 # --- Task 13: live provider orchestration with mocked fetches ---------------

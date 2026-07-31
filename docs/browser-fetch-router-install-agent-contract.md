@@ -95,15 +95,16 @@ browser-fetch-router doctor --global-install --global-shim /absolute/path/to/bro
 ```
 
 Package installability must be checked from outside the repository with
-`pip install .` against the checkout path, followed by
+`pip install <absolute-checkout>` against the checkout path, followed by
 `browser-fetch-router --help`.
 
 The candidate global install verifier reports its own identity, the explicitly
 targeted external shim identity, both package roots, schema defaults, and
 doctor health. It rejects self-verification. If the external command does not
 match the reviewed package contract, it returns `stale_global_install` with a
-`pipx install --force .` reinstall instruction before adapter smoke results
-are trusted.
+`pipx install --force "$checkout_root"` reinstall instruction using the
+reviewed checkout's captured absolute path before adapter smoke results are
+trusted.
 
 Contributor runs should leave generated virtualenvs, caches, bytecode, and
 package metadata ignored. A tracked-file path sweep should also report no

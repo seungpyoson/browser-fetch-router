@@ -75,6 +75,26 @@ class CostStoreUnavailable(RuntimeError):
         super().__init__("cost_store_unavailable")
 
 
+def _validated_bucket_state(
+    row: tuple[object, object],
+    *,
+    capacity: float,
+) -> tuple[float, float]:
+    try:
+        tokens = float(row[0])
+        updated_at = float(row[1])
+    except (TypeError, ValueError, OverflowError):
+        raise CostStoreUnavailable() from None
+    if (
+        not math.isfinite(tokens)
+        or not math.isfinite(updated_at)
+        or tokens < 0.0
+        or tokens > capacity
+    ):
+        raise CostStoreUnavailable()
+    return tokens, updated_at
+
+
 def _remaining_seconds(
     deadline_monotonic: float | None,
     fallback_seconds: float,
@@ -430,7 +450,10 @@ class TokenBucket:
                 if row is None:
                     tokens, updated_at = self.capacity, now
                 else:
-                    tokens, updated_at = float(row[0]), float(row[1])
+                    tokens, updated_at = _validated_bucket_state(
+                        row,
+                        capacity=self.capacity,
+                    )
                 elapsed = max(0.0, now - updated_at)
                 # Keep ordinary backward corrections from refilling, but do
                 # not preserve a bad future timestamp beyond one refill
@@ -475,7 +498,10 @@ class TokenBucket:
                 if row is None:
                     conn.execute("COMMIT")
                     return 0.0
-                tokens, updated_at = float(row[0]), float(row[1])
+                tokens, updated_at = _validated_bucket_state(
+                    row,
+                    capacity=self.capacity,
+                )
                 elapsed = max(0.0, now - updated_at)
                 effective_now = min(
                     max(now, updated_at),

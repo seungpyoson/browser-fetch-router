@@ -321,12 +321,18 @@ def sanitize_output_payload(
         return sanitized
     if isinstance(value, list):
         return [
-            sanitize_output_payload(item, _field_path=_field_path)
+            sanitize_output_payload(
+                item,
+                _field_path=(*_field_path, "[]"),
+            )
             for item in value
         ]
     if isinstance(value, tuple):
         return tuple(
-            sanitize_output_payload(item, _field_path=_field_path)
+            sanitize_output_payload(
+                item,
+                _field_path=(*_field_path, "[]"),
+            )
             for item in value
         )
     return value

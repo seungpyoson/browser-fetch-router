@@ -231,6 +231,20 @@ def test_output_payload_only_exempts_known_protocol_error_codes():
     assert payload["evidence"]["code"] == REDACTED
 
 
+def test_output_payload_does_not_exempt_error_codes_through_sequences():
+    credential_shaped_code = "jina_http_client_internal_error"
+
+    payload = sanitize_output_payload(
+        {
+            "error": [{"code": credential_shaped_code}],
+            "nested": {"error": {"code": [credential_shaped_code]}},
+        }
+    )
+
+    assert payload["error"][0]["code"] == REDACTED
+    assert payload["nested"]["error"]["code"][0] == REDACTED
+
+
 def test_url_with_only_path_question_mark_in_text_handled():
     """A genuine URL with sensitive query still gets redacted properly."""
     out = sanitize_audit_input(

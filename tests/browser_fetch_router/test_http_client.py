@@ -529,12 +529,29 @@ def _redirect_chain_requests(
         start_url,
         extra_headers={
             "Authorization": "Bearer synthetic-secret",
+            "Proxy-Authorization": "Basic synthetic-proxy-secret",
             "Cookie": "session=synthetic",
             "X-API-Key": "synthetic-provider-key",
             "X-Browser-Use-API-Key": "synthetic-browser-use-key",
+            "Api-Key": "synthetic-generic-key",
         },
     )
     return [b"".join(socket.sent) for socket in sockets]
+
+
+_SENSITIVE_REDIRECT_HEADER_LINES = (
+    b"Authorization: Bearer synthetic-secret\r\n",
+    b"Proxy-Authorization: Basic synthetic-proxy-secret\r\n",
+    b"Cookie: session=synthetic\r\n",
+    b"X-API-Key: synthetic-provider-key\r\n",
+    b"X-Browser-Use-API-Key: synthetic-browser-use-key\r\n",
+    b"Api-Key: synthetic-generic-key\r\n",
+)
+
+
+def _assert_sensitive_redirect_headers(request: bytes, *, present: bool) -> None:
+    for header_line in _SENSITIVE_REDIRECT_HEADER_LINES:
+        assert (header_line in request) is present
 
 
 def test_same_host_https_to_http_redirect_strips_sensitive_headers(monkeypatch):
@@ -545,10 +562,8 @@ def test_same_host_https_to_http_redirect_strips_sensitive_headers(monkeypatch):
         ["http://a.example/next"],
     )
 
-    assert b"Authorization:" in requests[0]
-    assert b"Cookie:" in requests[0]
-    assert b"Authorization:" not in requests[1]
-    assert b"Cookie:" not in requests[1]
+    _assert_sensitive_redirect_headers(requests[0], present=True)
+    _assert_sensitive_redirect_headers(requests[1], present=False)
 
 
 def test_same_host_port_change_strips_sensitive_headers():
@@ -558,10 +573,8 @@ def test_same_host_port_change_strips_sensitive_headers():
         loopback_ok=True,
     )
 
-    assert b"Authorization:" in requests[0]
-    assert b"Cookie:" in requests[0]
-    assert b"Authorization:" not in requests[1]
-    assert b"Cookie:" not in requests[1]
+    _assert_sensitive_redirect_headers(requests[0], present=True)
+    _assert_sensitive_redirect_headers(requests[1], present=False)
 
 
 def test_sensitive_headers_are_not_restored_on_a_to_b_to_a_redirect():
@@ -573,15 +586,9 @@ def test_sensitive_headers_are_not_restored_on_a_to_b_to_a_redirect():
         ],
     )
 
-    assert b"Authorization:" in requests[0]
-    assert b"Cookie:" in requests[0]
-    assert b"X-API-Key:" in requests[0]
-    assert b"X-Browser-Use-API-Key:" in requests[0]
+    _assert_sensitive_redirect_headers(requests[0], present=True)
     for request in requests[1:]:
-        assert b"Authorization:" not in request
-        assert b"Cookie:" not in request
-        assert b"X-API-Key:" not in request
-        assert b"X-Browser-Use-API-Key:" not in request
+        _assert_sensitive_redirect_headers(request, present=False)
 
 
 def test_307_redirect_preserves_method_and_body():

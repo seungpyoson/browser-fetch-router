@@ -361,10 +361,7 @@ def test_doctor_global_install_verification_detects_old_auth_contract_when_candi
     payload = json.loads(result.stdout)
     assert payload["status"] == "tool_setup_failed"
     assert payload["error"]["code"] == "stale_global_install"
-    assert (
-        "pipx install --force ."
-        in payload["error"]["reinstall_instruction"]
-    )
+    assert str(_REPO_ROOT.resolve()) in payload["error"]["reinstall_instruction"]
     global_install = payload["evidence"]["global_install"]
     assert global_install["target"]["executable"] == str(fake_exe)
     assert {
@@ -377,6 +374,34 @@ def test_doctor_global_install_verification_detects_old_auth_contract_when_candi
         "expected": True,
         "actual": False,
     } in global_install["command_mismatches"]
+
+
+def test_doctor_stale_install_remediation_uses_reviewed_absolute_checkout(
+    tmp_path,
+    monkeypatch,
+):
+    from browser_fetch_router.doctor import run_doctor
+    from browser_fetch_router.schema import schema_payload
+
+    stale_schema = schema_payload()
+    del stale_schema["output_schema"]["commandFlags"]["read-web"]["properties"][
+        "--allow-jina-auth"
+    ]
+    fake_exe = write_fake_global_bfr(tmp_path / "external", stale_schema)
+    unrelated_cwd = tmp_path / "unrelated-project"
+    unrelated_cwd.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(unrelated_cwd)
+
+    result = run_doctor(
+        global_install=True,
+        global_shim=str(fake_exe),
+    )
+
+    assert result["status"] == "tool_setup_failed"
+    instruction = result["error"]["reinstall_instruction"]
+    assert str(_REPO_ROOT.resolve()) in instruction
+    assert "`pipx install --force .`" not in instruction
 
 
 def test_doctor_global_install_still_detects_stale_schema_defaults(tmp_path):

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -13,11 +14,6 @@ from browser_fetch_router.env_allowlist import provider_credential_state
 from browser_fetch_router.paths import cache_dir, config_dir, ensure_all_dirs, state_dir
 from browser_fetch_router.schema import envelope, schema_payload
 
-GLOBAL_INSTALL_REINSTALL_INSTRUCTION = (
-    "Reinstall the reviewed branch into the global environment, for example "
-    "`pipx install --force .`, then rerun doctor --global-install with "
-    "the captured absolute --global-shim path."
-)
 SAFE_GLOBAL_ENV_KEYS = {
     "HOME",
     "PATH",
@@ -28,6 +24,20 @@ SAFE_GLOBAL_ENV_KEYS = {
     "USER",
     "LOGNAME",
 }
+
+
+def _global_install_reinstall_instruction() -> str:
+    package_root = Path(__file__).resolve().parents[1]
+    if (package_root / "pyproject.toml").is_file():
+        install_target = shlex.quote(str(package_root))
+    else:
+        install_target = '"$reviewed_checkout_root"'
+    return (
+        "Reinstall the reviewed checkout into the global environment with "
+        f"`pipx install --force {install_target}`, then rerun "
+        "doctor --global-install with the captured absolute --global-shim "
+        "path."
+    )
 
 
 def _provider_evidence() -> dict[str, dict[str, object]]:
@@ -98,7 +108,7 @@ def run_doctor(
             error: dict[str, Any] = {"code": error_code}
             if error_code == "stale_global_install":
                 error["reinstall_instruction"] = (
-                    GLOBAL_INSTALL_REINSTALL_INSTRUCTION
+                    _global_install_reinstall_instruction()
                 )
             return envelope(
                 command="doctor",

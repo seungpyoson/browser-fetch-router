@@ -101,9 +101,10 @@
 - Package installability passed from a temporary outside-repo virtualenv: `pip install -q .`, `browser-fetch-router --help`, and `browser-fetch-router schema --json` all exited `0`; schema reported `browser-fetch-router.v1` and `interactive-browser.providerCapabilities[0].status == live`.
 - Branch `doctor --global-install --json` verifier first detected the stale
   global shim (`interactive-browser.--max-cost-usd` default `0.05`, missing
-  provider capability statuses). After `pipx install --force .`, the same
-  verifier passed from a temporary HOME with `status: ok`, cost default `0.25`,
-  and cloud provider status `live`.
+  provider capability statuses). After
+  `pipx install --force "$checkout_root"` with the reviewed checkout's captured
+  absolute path, the same verifier passed from a temporary HOME with
+  `status: ok`, cost default `0.25`, and cloud provider status `live`.
 - Global controlled-HOME adapter smoke passed: `install-agent --all --force
   --json` returned `ok` with Kimi skipped/default-disabled by design, explicit
   `install-agent kimi --force --json` returned `ok`, and global `read-web

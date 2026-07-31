@@ -115,6 +115,8 @@ activating or prepending the reviewed candidate environment. Then run the
 candidate verifier against that absolute target:
 
 ```bash
+checkout_root="/absolute/path/to/reviewed-browser-fetch-router"
+cd "$checkout_root"
 external_bfr_shim="$(command -v browser-fetch-router)"
 python3 -m browser_fetch_router doctor --global-install --global-shim "$external_bfr_shim" --json
 ```
@@ -123,7 +125,8 @@ The verifier reports candidate and target identities, package roots, schema
 defaults, the target's `read-web --help` capability, and doctor health. It
 rejects self-verification. If the external command does not match this
 package's expected contract it returns `stale_global_install` with a
-`pipx install --force .` reinstall instruction.
+`pipx install --force "$checkout_root"` reinstall instruction using the
+reviewed checkout's captured absolute path.
 
 ## Tests
 
