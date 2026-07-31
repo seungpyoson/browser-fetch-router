@@ -447,7 +447,7 @@ def test_N_cache_write_failure_warns_to_stderr(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(
         rw,
         "fetch_jina",
-        lambda url, ctx: {
+        lambda url, ctx, **_kwargs: {
             "status": "ok",
             "provider": "jina",
             "content_markdown": "x",
@@ -487,7 +487,8 @@ def test_P_malformed_credential_treated_as_missing(tmp_path, monkeypatch, capsys
     warning — NOT through unsafe_url_blocked from the header validator
     (which would falsely blame the user's URL)."""
     monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("PARALLEL_API_KEY", "key\xff")
+    malformed_value = "key\xff"
+    monkeypatch.setenv("PARALLEL_API_KEY", malformed_value)
     from browser_fetch_router.providers import parallel
 
     ctx = {"allow_paid": True}
@@ -497,7 +498,8 @@ def test_P_malformed_credential_treated_as_missing(tmp_path, monkeypatch, capsys
     assert result["status"] == "quota_or_key_missing"
     assert result["error"]["code"] == "parallel_key_missing"
     assert "PARALLEL_API_KEY" in captured.err
-    assert "non-ASCII" in captured.err or "non-printable" in captured.err
+    assert "empty or malformed" in captured.err
+    assert malformed_value not in captured.err
 
 
 def test_Q_run_cleanup_real_subprocess_lands_in_cleaned_bucket(tmp_path, monkeypatch):

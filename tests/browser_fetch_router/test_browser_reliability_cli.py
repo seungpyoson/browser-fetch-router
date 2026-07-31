@@ -103,9 +103,9 @@ def test_read_web_cli_accepts_short_valid_public_page(
     monkeypatch, tmp_path, capsys
 ):
     monkeypatch.setenv("HOME", str(tmp_path))
-    from browser_fetch_router import read_web
+    from browser_fetch_router.providers import jina
 
-    monkeypatch.setattr(read_web, "SafeHttpClient", _TextClient)
+    monkeypatch.setattr(jina, "SafeHttpClient", _TextClient)
 
     rc = cli.main(["read-web", "https://example.com/", "--json", "--no-cache"])
 
@@ -118,9 +118,9 @@ def test_read_web_cli_accepts_short_valid_public_page(
 
 def test_read_web_cli_handles_reddit_listing_and_post_urls(monkeypatch, tmp_path, capsys):
     monkeypatch.setenv("HOME", str(tmp_path))
-    from browser_fetch_router import read_web
+    from browser_fetch_router.providers import reddit
 
-    monkeypatch.setattr(read_web, "SafeHttpClient", _RedditClient)
+    monkeypatch.setattr(reddit, "SafeHttpClient", _RedditClient)
 
     listing_rc = cli.main([
         "read-web",
