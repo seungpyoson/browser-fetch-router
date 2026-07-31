@@ -123,7 +123,7 @@ The verifier reports candidate and target identities, package roots, schema
 defaults, the target's `read-web --help` capability, and doctor health. It
 rejects self-verification. If the external command does not match this
 package's expected contract it returns `stale_global_install` with a
-`pipx reinstall --force .` reinstall instruction.
+`pipx install --force .` reinstall instruction.
 
 ## Tests
 

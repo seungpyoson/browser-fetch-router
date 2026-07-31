@@ -4,6 +4,7 @@ import json
 import re
 import uuid
 from datetime import UTC, datetime
+from typing import Any
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 from browser_fetch_router.paths import (
@@ -254,6 +255,49 @@ def sanitize_audit_input(value: str) -> str:
     if final_matches or final_exhausted:
         return REDACTED
     return candidate
+
+
+def sanitize_output_payload(
+    value: Any,
+    *,
+    field_name: str | None = None,
+) -> Any:
+    """Redact credential-shaped strings before results reach caches or stdout.
+
+    URL fields always receive component-aware query redaction. Other strings
+    remain byte-for-byte unchanged unless the multi-view secret detector finds
+    a match or exhausts its decode budget.
+    """
+    if isinstance(value, str):
+        # Error codes are trusted protocol identifiers (for example,
+        # ``jina_local_rate_limited``), not provider-supplied prose. Their
+        # public ``jina_`` prefix intentionally overlaps the conservative
+        # credential detector.
+        if field_name == "code":
+            return value
+        is_url_field = (
+            field_name == "url"
+            or bool(field_name and field_name.endswith("_url"))
+        )
+        matches, exhausted = _multi_view_matches(value)
+        if is_url_field or matches or exhausted:
+            return sanitize_audit_input(value)
+        return value
+    if isinstance(value, dict):
+        sanitized: dict[Any, Any] = {}
+        for key, item in value.items():
+            safe_key = sanitize_output_payload(key)
+            child_field = key.lower() if isinstance(key, str) else None
+            sanitized[safe_key] = sanitize_output_payload(
+                item,
+                field_name=child_field,
+            )
+        return sanitized
+    if isinstance(value, list):
+        return [sanitize_output_payload(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(sanitize_output_payload(item) for item in value)
+    return value
 
 
 def append_audit(event: dict[str, object]) -> str:

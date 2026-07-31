@@ -330,7 +330,10 @@ def test_doctor_global_install_verification_detects_old_auth_contract_when_candi
     payload = json.loads(result.stdout)
     assert payload["status"] == "tool_setup_failed"
     assert payload["error"]["code"] == "stale_global_install"
-    assert "pipx reinstall" in payload["error"]["reinstall_instruction"]
+    assert (
+        "pipx install --force ."
+        in payload["error"]["reinstall_instruction"]
+    )
     global_install = payload["evidence"]["global_install"]
     assert global_install["target"]["executable"] == str(fake_exe)
     assert {

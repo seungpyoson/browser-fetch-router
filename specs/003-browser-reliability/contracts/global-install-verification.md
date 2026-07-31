@@ -23,7 +23,7 @@ Prove that the real user-facing `browser-fetch-router` command resolves to the r
 
 If schema defaults, command behavior, adapter text, or package location do not
 match the reviewed branch, verification must fail with
-`stale_global_install` and a `pipx reinstall --force .` reinstall instruction.
+`stale_global_install` and a `pipx install --force .` reinstall instruction.
 
 ## Acceptance Commands
 

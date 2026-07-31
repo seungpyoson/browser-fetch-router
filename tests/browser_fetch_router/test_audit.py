@@ -174,6 +174,45 @@ def test_cli_request_bearing_exception_is_secret_free_everywhere(
         _assert_not_recoverable(output, authorization)
 
 
+def test_cli_success_payload_is_secret_free_everywhere(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    from browser_fetch_router import cli
+
+    authorization = f"Authorization: Bearer {SYNTHETIC_JINA_TOKEN}"
+    request_url = (
+        "https://example.com/?next="
+        + _encode_layers(SYNTHETIC_JINA_TOKEN, 2)
+    )
+
+    cli._emit(
+        "read-web",
+        url=request_url,
+        handler=lambda: {
+            "status": "ok",
+            "url": request_url,
+            "content_markdown": f"synthetic result: {authorization}",
+            "evidence": {
+                "provider_url": request_url,
+                "request_warning": authorization,
+            },
+            "warnings": [{"message": authorization}],
+        },
+    )
+    captured = capsys.readouterr()
+    audit_path = (
+        tmp_path / ".local" / "state" / "browser-fetch-router" / "audit.jsonl"
+    )
+    audit_text = audit_path.read_text()
+
+    for output in (captured.out, captured.err, audit_text):
+        _assert_not_recoverable(output, SYNTHETIC_JINA_TOKEN)
+        _assert_not_recoverable(output, authorization)
+
+
 def test_url_with_only_path_question_mark_in_text_handled():
     """A genuine URL with sensitive query still gets redacted properly."""
     out = sanitize_audit_input(

@@ -102,7 +102,7 @@ The candidate global install verifier reports its own identity, the explicitly
 targeted external shim identity, both package roots, schema defaults, and
 doctor health. It rejects self-verification. If the external command does not
 match the reviewed package contract, it returns `stale_global_install` with a
-`pipx reinstall --force .` reinstall instruction before adapter smoke results
+`pipx install --force .` reinstall instruction before adapter smoke results
 are trusted.
 
 Contributor runs should leave generated virtualenvs, caches, bytecode, and

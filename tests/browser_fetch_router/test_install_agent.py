@@ -810,7 +810,7 @@ def test_global_install_contract_docs_include_freshness_verifier():
     for doc in [readme, contract, install_contract]:
         assert "doctor --global-install --global-shim" in doc
         assert "stale_global_install" in doc
-        assert "pipx reinstall" in doc
+        assert "pipx install --force ." in doc
 
 
 def test_install_agent_contract_docs_pin_skip_reason_and_adapter_path_modes():

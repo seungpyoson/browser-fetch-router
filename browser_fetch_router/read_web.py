@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
+from browser_fetch_router.audit import sanitize_output_payload
 from browser_fetch_router.cache import CacheStore, InflightLock, ROUTE_TTLS, cache_key
 from browser_fetch_router.cost import CostStoreUnavailable, TokenBucket
 from browser_fetch_router.env_allowlist import (
@@ -404,7 +405,7 @@ def _maybe_paid_fallback(
 
 
 def _shape_envelope(result: dict[str, Any], url: str, route: str) -> dict[str, Any]:
-    return envelope(
+    payload = envelope(
         command="read-web",
         status=result.get("status", "internal_error"),
         url=url,
@@ -416,6 +417,7 @@ def _shape_envelope(result: dict[str, Any], url: str, route: str) -> dict[str, A
         quality=(result.get("evidence") or {}).get("quality"),
         error=result.get("error"),
     )
+    return sanitize_output_payload(payload)
 
 
 def _finalize(

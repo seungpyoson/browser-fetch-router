@@ -1,5 +1,7 @@
+import json
 import threading
 import time
+from urllib.parse import quote, unquote
 
 import pytest
 
@@ -249,6 +251,33 @@ def test_router_rejects_reused_jina_client_before_parallel(monkeypatch, tmp_path
     assert result["status"] == "tool_setup_failed"
     assert result["error"]["code"] == "provider_client_isolation_failed"
     assert parallel_called is False
+
+
+def test_shape_envelope_redacts_jina_secret_before_cache_or_output():
+    from browser_fetch_router import read_web as module
+
+    encoded_key = quote(SYNTHETIC_JINA_KEY, safe="")
+    request_url = f"https://example.com/?next={encoded_key}"
+    authorization = f"Authorization: Bearer {SYNTHETIC_JINA_KEY}"
+
+    payload = module._shape_envelope(
+        {
+            "status": "ok",
+            "provider": "jina-reader",
+            "content_markdown": authorization,
+            "evidence": {
+                "provider_url": f"https://r.jina.ai/{request_url}",
+                "warning": authorization,
+            },
+            "error": None,
+        },
+        request_url,
+        "jina-reader",
+    )
+    serialized = json.dumps(payload)
+
+    assert SYNTHETIC_JINA_KEY not in unquote(serialized)
+    assert authorization not in unquote(serialized)
 
 
 def test_jina_legacy_cache_misses_and_modes_do_not_cross(monkeypatch, tmp_path):

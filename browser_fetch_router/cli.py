@@ -6,7 +6,11 @@ import os
 import sys
 from collections.abc import Sequence
 
-from browser_fetch_router.audit import append_audit, sanitize_audit_input
+from browser_fetch_router.audit import (
+    append_audit,
+    sanitize_audit_input,
+    sanitize_output_payload,
+)
 from browser_fetch_router.schema import envelope, schema_payload
 from browser_fetch_router.status import STATUS_EXIT_CODES
 from browser_fetch_router.url_safety import SafetyError
@@ -176,8 +180,9 @@ def _serialize_or_internal_error(
     the caller can audit the actually-emitted payload, not the failed one.
     """
     try:
-        return json.dumps(payload, sort_keys=True), payload
-    except (TypeError, ValueError) as exc:
+        safe_payload = sanitize_output_payload(payload)
+        return json.dumps(safe_payload, sort_keys=True), safe_payload
+    except (TypeError, ValueError, RecursionError) as exc:
         fallback = envelope(
             command=command,
             status="internal_error",

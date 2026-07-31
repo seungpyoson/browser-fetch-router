@@ -116,7 +116,7 @@ Expected: the global shim resolves to the reviewed package, schema defaults
 match the branch, doctor is `ok`, `doctor --global-install --json` reports the
 shim path and current schema defaults, and the public smoke succeeds. If the
 global command is stale, the verifier returns `stale_global_install` with a
-`pipx reinstall --force .` reinstall instruction.
+`pipx install --force .` reinstall instruction.
 
 ## Latest Local Verification Evidence
 

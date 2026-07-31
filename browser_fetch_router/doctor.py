@@ -15,7 +15,7 @@ from browser_fetch_router.schema import envelope, schema_payload
 
 GLOBAL_INSTALL_REINSTALL_INSTRUCTION = (
     "Reinstall the reviewed branch into the global environment, for example "
-    "`pipx reinstall --force .`, then rerun doctor --global-install with "
+    "`pipx install --force .`, then rerun doctor --global-install with "
     "the captured absolute --global-shim path."
 )
 SAFE_GLOBAL_ENV_KEYS = {
