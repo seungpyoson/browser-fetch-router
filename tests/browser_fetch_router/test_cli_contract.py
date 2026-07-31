@@ -345,7 +345,7 @@ def test_dispatcher_returns_internal_error_envelope_for_uncaught_exception(tmp_p
     assert payload["url"] == "https://example.com/"
     assert payload["error"]["code"] == "uncaught_exception"
     assert payload["error"]["type"] == "RuntimeError"
-    assert "simulated bug" in payload["error"]["message"]
+    assert payload["error"]["message"] == "Internal handler failure"
 
 
 def test_dispatcher_converts_keyboardinterrupt_to_interrupted_envelope(tmp_path, monkeypatch, capsys):

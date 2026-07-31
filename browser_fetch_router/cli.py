@@ -6,7 +6,7 @@ import os
 import sys
 from collections.abc import Sequence
 
-from browser_fetch_router.audit import append_audit
+from browser_fetch_router.audit import append_audit, sanitize_audit_input
 from browser_fetch_router.schema import envelope, schema_payload
 from browser_fetch_router.status import STATUS_EXIT_CODES
 from browser_fetch_router.url_safety import SafetyError
@@ -55,13 +55,14 @@ def _emit(
     from browser_fetch_router.lifecycle import InvalidSessionId
 
     interrupted = False
+    output_url = sanitize_audit_input(url) if isinstance(url, str) else url
     try:
         payload = handler()
     except SafetyError as exc:
         payload = envelope(
             command=command,
             status="unsafe_url_blocked",
-            url=url,
+            url=output_url,
             error={"code": str(exc), "message": "URL blocked by safety policy"},
         )
     except InvalidScope as exc:
@@ -74,7 +75,7 @@ def _emit(
         payload = envelope(
             command=command,
             status="usage_error",
-            url=url,
+            url=output_url,
             error={
                 "code": "invalid_approval_scope",
                 "message": str(exc),
@@ -91,7 +92,7 @@ def _emit(
         payload = envelope(
             command=command,
             status="usage_error",
-            url=url,
+            url=output_url,
             error={
                 "code": "invalid_session_id",
                 "message": str(exc),
@@ -102,7 +103,7 @@ def _emit(
         payload = envelope(
             command=command,
             status="interrupted",
-            url=url,
+            url=output_url,
             error={
                 "code": "user_interrupt",
                 "message": "Operation cancelled by SIGINT (Ctrl-C)",
@@ -117,7 +118,7 @@ def _emit(
         payload = envelope(
             command=command,
             status="interrupted",
-            url=url,
+            url=output_url,
             error={
                 "code": "system_exit",
                 "message": f"SystemExit raised by handler (code={exc.code!r})",
@@ -128,10 +129,10 @@ def _emit(
         payload = envelope(
             command=command,
             status="internal_error",
-            url=url,
+            url=output_url,
             error={
                 "code": "uncaught_exception",
-                "message": str(exc)[:200],
+                "message": "Internal handler failure",
                 "type": type(exc).__name__,
             },
         )
@@ -139,7 +140,11 @@ def _emit(
     # Single serialization site — guarded so a non-JSON-serializable
     # handler payload (e.g., evidence containing a function or Path object)
     # downgrades to `internal_error` instead of crashing the CLI.
-    serialized, payload = _serialize_or_internal_error(payload, command, url)
+    serialized, payload = _serialize_or_internal_error(
+        payload,
+        command,
+        output_url,
+    )
     print(serialized)
     if audit:
         _emit_audit(command, url=url, task=task, payload=payload)
@@ -179,7 +184,7 @@ def _serialize_or_internal_error(
             url=url,
             error={
                 "code": "non_serializable_payload",
-                "message": str(exc)[:200],
+                "message": "Handler returned a non-serializable payload",
                 "type": type(exc).__name__,
             },
         )
