@@ -27,13 +27,42 @@ class _Response:
 
 
 class _TextClient:
-    def __init__(self, text: str) -> None:
+    def __init__(self, text: str, *, status_code: int = 200) -> None:
         self.text = text
+        self.status_code = status_code
         self.requested: list[str] = []
+        self.requests: list[dict[str, object]] = []
 
-    def get_text(self, url: str, *, max_bytes: int) -> _Response:
+    def get_text(
+        self,
+        url: str,
+        *,
+        max_bytes: int,
+        extra_headers: dict[str, str] | None = None,
+    ) -> _Response:
         self.requested.append(url)
-        return _Response(200, self.text)
+        self.requests.append(
+            {
+                "url": url,
+                "max_bytes": max_bytes,
+                "extra_headers": extra_headers,
+            }
+        )
+        return _Response(self.status_code, self.text)
+
+
+class _FailingTextClient:
+    def __init__(self, message: str) -> None:
+        self.message = message
+
+    def get_text(
+        self,
+        url: str,
+        *,
+        max_bytes: int,
+        extra_headers: dict[str, str] | None = None,
+    ) -> _Response:
+        raise RuntimeError(self.message)
 
 
 class _RequestClient:
@@ -72,6 +101,100 @@ def test_jina_accepts_short_valid_public_page_content():
     assert "illustrative examples" in result["content_markdown"]
     assert result["evidence"]["quality"]["is_short_valid_content"] is True
     assert client.requested == ["https://r.jina.ai/https://example.com/"]
+
+
+def test_jina_uses_anonymous_request_when_key_is_absent(monkeypatch):
+    monkeypatch.delenv("JINA_API_KEY", raising=False)
+    client = _TextClient(_example_domain_jina_text())
+
+    result = jina.fetch("https://example.com/", {"http_client": client})
+
+    assert result["status"] == "ok"
+    assert client.requests[0]["extra_headers"] is None
+
+
+def test_jina_sends_bearer_header_when_key_is_configured(monkeypatch):
+    monkeypatch.setenv("JINA_API_KEY", "jina_synthetic_configured_value")
+    client = _TextClient(_example_domain_jina_text())
+
+    result = jina.fetch("https://example.com/", {"http_client": client})
+
+    assert result["status"] == "ok"
+    assert client.requests[0]["extra_headers"] == {
+        "Authorization": "Bearer jina_synthetic_configured_value"
+    }
+
+
+def test_jina_rejects_malformed_key_without_request(monkeypatch, capsys):
+    monkeypatch.setenv("JINA_API_KEY", "jina_synthetic\ninvalid")
+    client = _TextClient(_example_domain_jina_text())
+
+    result = jina.fetch("https://example.com/", {"http_client": client})
+
+    assert result["status"] == "quota_or_key_missing"
+    assert result["error"]["code"] == "jina_key_malformed"
+    assert client.requests == []
+    assert "jina_synthetic" not in json.dumps(result)
+    assert "jina_synthetic" not in capsys.readouterr().err
+
+
+def test_jina_maps_auth_failures_without_echoing_key(monkeypatch):
+    synthetic_key = "jina_synthetic_configured_value"
+    monkeypatch.setenv("JINA_API_KEY", synthetic_key)
+
+    for status_code in (401, 403):
+        client = _TextClient(
+            f"Invalid Authorization: Bearer {synthetic_key}",
+            status_code=status_code,
+        )
+
+        result = jina.fetch("https://example.com/", {"http_client": client})
+
+        assert result["status"] == "quota_or_key_missing"
+        assert result["error"]["code"] == "jina_auth_failed"
+        assert result["error"]["http_status"] == status_code
+        assert synthetic_key not in json.dumps(result)
+
+
+def test_jina_maps_rate_limit():
+    client = _TextClient("rate limit exceeded", status_code=429)
+
+    result = jina.fetch("https://example.com/", {"http_client": client})
+
+    assert result["status"] == "rate_limited"
+    assert result["error"] == {
+        "code": "jina_rate_limited",
+        "http_status": 429,
+    }
+
+
+def test_jina_maps_service_unavailable_as_provider_failure():
+    client = _TextClient("temporarily unavailable", status_code=503)
+
+    result = jina.fetch("https://example.com/", {"http_client": client})
+
+    assert result["status"] == "provider_unavailable"
+    assert result["error"] == {
+        "code": "jina_http_error",
+        "http_status": 503,
+    }
+
+
+def test_jina_request_exception_does_not_echo_configured_key(monkeypatch):
+    synthetic_key = "jina_synthetic_configured_value"
+    monkeypatch.setenv("JINA_API_KEY", synthetic_key)
+    client = _FailingTextClient(
+        f"failed with Authorization: Bearer {synthetic_key}"
+    )
+
+    result = jina.fetch("https://example.com/", {"http_client": client})
+
+    assert result["status"] == "provider_unavailable"
+    assert result["error"] == {
+        "code": "jina_request_failed",
+        "message": "Jina Reader request failed",
+    }
+    assert synthetic_key not in json.dumps(result)
 
 
 def test_read_web_accepts_short_valid_public_page_content(monkeypatch, tmp_path):

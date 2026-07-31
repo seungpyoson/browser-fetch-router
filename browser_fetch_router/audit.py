@@ -42,6 +42,9 @@ SECRET_TEXT_PATTERNS = [
     # this from Stripe (`sk_live_...` / `sk_test_...`) which have an
     # underscore in position 3 and need their own pattern below.
     re.compile(r"sk-[A-Za-z0-9_\-]{20,}"),
+    # Jina API keys use the `jina_` prefix. Require a substantial body to
+    # avoid redacting ordinary prose or provider names.
+    re.compile(r"jina_[A-Za-z0-9_-]{20,}"),
     re.compile(r"xox[bpars]-[A-Za-z0-9-]+"),
     re.compile(r"eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+"),
     re.compile(r"AKIA[0-9A-Z]{16}"),

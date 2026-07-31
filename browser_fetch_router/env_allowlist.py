@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import os
+from typing import Literal
+
+ProviderCredentialState = Literal["missing", "malformed", "configured"]
 
 # Provider keys we may expose downstream when explicitly required.
 KNOWN_PROVIDER_KEYS = frozenset({
     "PARALLEL_API_KEY",
+    "JINA_API_KEY",
     "BROWSERBASE_API_KEY",
     "BROWSER_USE_API_KEY",
 })
@@ -55,35 +59,50 @@ SAFE_BASE_ENV_KEYS = frozenset({
 _WARNED_MALFORMED_CREDS: set[str] = set()
 
 
-def provider_credential(env_var: str) -> str | None:
-    """Read a provider credential from the environment, treating malformed
-    bytes as missing.
+def _provider_credential_value_and_state(
+    env_var: str,
+) -> tuple[str | None, ProviderCredentialState]:
+    if env_var not in os.environ:
+        return None, "missing"
+    value = os.environ[env_var]
+    if not value or not value.isascii() or not value.isprintable():
+        return None, "malformed"
+    return value, "configured"
 
-    A credential containing non-ASCII or non-printable bytes (typo, copy-
-    paste artifact, leftover BOM, etc.) cannot be safely placed in an HTTP
-    `Authorization` header — the validator in `_validate_extra_headers`
-    rightly rejects it with `HostHeaderSmuggling`, which would propagate
-    to the user as `unsafe_url_blocked` (exit 4) and falsely blame their
-    URL for a config error. Validating at the read boundary instead
-    routes the failure through the existing `quota_or_key_missing`
-    path with a stderr warning that explains why a present env var is
-    being treated as unset. Single source of truth across providers.
+
+def provider_credential_state(env_var: str) -> ProviderCredentialState:
+    """Report whether a provider credential is absent, malformed, or usable.
+
+    This check is side-effect free so diagnostics can report local
+    configuration without emitting warnings or exposing the credential.
+    """
+    _value, state = _provider_credential_value_and_state(env_var)
+    return state
+
+
+def provider_credential(env_var: str) -> str | None:
+    """Read a provider credential, treating empty or malformed values as missing.
+
+    An empty credential, or one containing non-ASCII or non-printable bytes
+    (typo, copy-paste artifact, leftover BOM, etc.), cannot be safely placed
+    in an HTTP `Authorization` header. Validating at the read boundary avoids
+    misclassifying credential configuration as an unsafe URL.
 
     Warnings are deduplicated per-process via `_WARNED_MALFORMED_CREDS`
     so a provider that calls this function multiple times in a single
     invocation (retry, doctor probe, fallback) only surfaces the warning
     once.
     """
-    value = os.environ.get(env_var)
-    if not value:
+    value, state = _provider_credential_value_and_state(env_var)
+    if state == "missing":
         return None
-    if not value.isascii() or not value.isprintable():
+    if state == "malformed":
         if env_var not in _WARNED_MALFORMED_CREDS:
             import sys
 
             sys.stderr.write(
-                f"[bfr] warning: {env_var} contains non-ASCII or non-printable "
-                f"bytes; treating as unset\n"
+                f"[bfr] warning: {env_var} is empty or contains non-ASCII or "
+                f"non-printable bytes; treating as unset\n"
             )
             _WARNED_MALFORMED_CREDS.add(env_var)
         return None

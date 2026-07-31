@@ -30,7 +30,13 @@ class _Response:
 
 
 class _TextClient:
-    def get_text(self, url: str, *, max_bytes: int) -> _Response:
+    def get_text(
+        self,
+        url: str,
+        *,
+        max_bytes: int,
+        extra_headers: dict[str, str] | None = None,
+    ) -> _Response:
         return _Response(
             200,
             "\n".join(

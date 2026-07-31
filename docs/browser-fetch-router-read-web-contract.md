@@ -45,6 +45,24 @@ public content:
 Browser-required statuses must point to `interactive-browser` through
 `next_path` when that is the correct next surface.
 
+## Jina Reader Authentication
+
+Jina Reader remains available anonymously when `JINA_API_KEY` is absent. When
+the variable contains a header-safe value, the Jina adapter automatically sends
+it as a Bearer credential. Authenticated Reader calls consume the Jina
+account's free or prepaid token balance; they do not require `--allow-paid`.
+
+The adapter fails before making a request when the variable is empty or
+malformed. Jina HTTP responses have explicit classifications:
+
+- 401 and 403 return `quota_or_key_missing` with `jina_auth_failed`;
+- 429 returns `rate_limited` with `jina_rate_limited`;
+- other provider errors return `provider_unavailable`.
+
+`doctor --json` reports only the local Jina credential state
+(`anonymous`, `authenticated`, or `malformed`). It does not make a Reader
+request, expose credential metadata, or claim that the remote key is valid.
+
 ## Paid Fallback
 
 Parallel Extract is a paid fallback only for generic public web reads whose

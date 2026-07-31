@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from browser_fetch_router.env_allowlist import provider_credential_state
 from browser_fetch_router.paths import cache_dir, config_dir, ensure_all_dirs, state_dir
 from browser_fetch_router.schema import envelope, schema_payload
 
@@ -25,6 +26,20 @@ SAFE_GLOBAL_ENV_KEYS = {
     "USER",
     "LOGNAME",
 }
+
+
+def _provider_evidence() -> dict[str, dict[str, str]]:
+    jina_state = provider_credential_state("JINA_API_KEY")
+    reported_state = {
+        "missing": "anonymous",
+        "malformed": "malformed",
+        "configured": "authenticated",
+    }[jina_state]
+    return {
+        "jina-reader": {
+            "credential_state": reported_state,
+        }
+    }
 
 
 def _too_permissive(path: Path) -> bool:
@@ -55,7 +70,10 @@ def run_doctor(*, global_install: bool = False) -> dict[str, object]:
         for entry in cache_dir().rglob("*"):
             if entry.is_file() and (stat.S_IMODE(entry.stat().st_mode) & 0o033):
                 cache_warn.append(str(entry))
-    evidence: dict[str, Any] = {"paths": paths}
+    evidence: dict[str, Any] = {
+        "paths": paths,
+        "providers": _provider_evidence(),
+    }
     if global_install:
         global_result = verify_global_install()
         evidence["global_install"] = global_result["evidence"]

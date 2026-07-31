@@ -34,6 +34,18 @@ browser-fetch-router read-user-tabs list --json
 browser-fetch-router interactive-browser "open example.com and summarize visible text" --json
 ```
 
+### read-web Provider Credential
+
+Generic public pages use Jina Reader. When `JINA_API_KEY` is absent, the router
+uses Jina's anonymous Reader access. When the key is present, the router sends
+it automatically for higher authenticated limits; those requests consume the
+Jina account's free or prepaid token balance.
+
+`JINA_API_KEY` does not require `--allow-paid`. That flag continues to control
+only the paid Parallel Extract fallback. `browser-fetch-router doctor --json`
+reports whether Jina is anonymous, authenticated, or locally malformed without
+printing or validating the key over the network.
+
 ### read-user-tabs CDP Setup
 
 `read-user-tabs` reads from a loopback Chrome CDP endpoint at

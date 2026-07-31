@@ -86,6 +86,7 @@ MODERN_SECRET_TOKENS = [
     ),
     ("google-api-key", "AIzaSy" + "x" * 33),
     ("twilio-key-sid", "SK" + "0" * 32),
+    ("jina-api-key", "jina_" + "x" * 32),
 ]
 
 

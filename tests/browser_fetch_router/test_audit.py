@@ -41,6 +41,19 @@ def test_natural_language_task_with_secret_still_redacted():
     assert "delete the file using token" in out
 
 
+def test_jina_api_key_redacted_from_text_and_url_path():
+    token = "jina_" + "x" * 32
+
+    for value in (
+        f"use Jina credential {token} for this request",
+        f"https://example.com/debug/{token}",
+    ):
+        out = sanitize_audit_input(value)
+
+        assert token not in out
+        assert "[redacted]" in out
+
+
 def test_url_with_only_path_question_mark_in_text_handled():
     """A genuine URL with sensitive query still gets redacted properly."""
     out = sanitize_audit_input(

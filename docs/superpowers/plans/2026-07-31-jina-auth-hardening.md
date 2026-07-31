@@ -24,9 +24,9 @@ contracts.
 
 **Files:**
 
-- Modify: `/Users/spson/Projects/Claude/agent-config/lib/tests/test_key_registry.py`
-- Modify: `/Users/spson/Projects/Claude/agent-config/lib/key_registry.sh`
-- Do not modify: `/Users/spson/Projects/Claude/agent-config/lib/load_env.py`
+- Modify: `../agent-config/lib/tests/test_key_registry.py`
+- Modify: `../agent-config/lib/key_registry.sh`
+- Do not modify: `../agent-config/lib/load_env.py`
 
 **Step 1: Write the failing registry test**
 
@@ -259,9 +259,8 @@ Do not include a real key or 1Password secret value.
 
 **Files/state:**
 
-- Source:
-  `/Users/spson/Projects/Claude/agent-config/lib/key_registry.sh`
-- Runtime mirror: `/Users/spson/.claude/lib/key_registry.sh`
+- Source: `../agent-config/lib/key_registry.sh`
+- Runtime mirror: `~/.claude/lib/key_registry.sh`
 - Credential cache managed by the existing `load-env` workflow
 
 **Step 1: Confirm source tests and inspect the exact target**
