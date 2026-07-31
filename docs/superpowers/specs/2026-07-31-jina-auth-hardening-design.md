@@ -47,6 +47,16 @@ compatibility gaps:
 - fixed 65-character validation was not supported by a public Jina contract;
 - grouping `401` and `403` together would mislabel balance or resource-limit
   failures as invalid authentication;
+- the shared `auth_required` finalizer would direct an anonymous Jina `401` to
+  `interactive-browser`, contradicting the new retry-with-auth path;
+- Parallel fallback results were stored under the Jina classification cache
+  key, so a naive auth-mode partition could duplicate paid fallback calls;
+- the existing SQLite token bucket was atomic after initialization but raced
+  when many processes initialized a missing database concurrently;
+- a generic provider context could accidentally carry Jina credential material
+  into the Parallel fallback adapter;
+- a candidate global installation could still verify itself if its executable
+  appeared first on `PATH`;
 - the sibling `agent-config` PR did not update its literal inventory, causing
   CI to fail.
 
@@ -78,7 +88,13 @@ The following alternatives are rejected:
 - **One-way cache sharing from anonymous to authenticated mode:** it could save
   account tokens, but it would make an explicitly authenticated invocation
   report behavior governed by anonymous limits. Version one uses symmetric
-  isolation for a simpler and more truthful contract.
+  isolation for Jina-produced results. Parallel-produced fallback results are
+  mode-independent and use a separate shared namespace because their envelope
+  identifies the actual provider and sharing them prevents duplicate paid
+  calls.
+- **Mode-local storage for Parallel fallback results:** it would partition the
+  same paid public result by an unrelated Jina-auth choice and could charge for
+  the same fallback twice.
 - **A strict rolling-window limiter:** the existing SQLite token-bucket
   primitive provides an adequate local burst guard without adding a second
   rate-limiter algorithm. Its continuous-refill behavior is documented
@@ -151,7 +167,10 @@ When the flag is absent:
 - it sends no Authorization header;
 - a configured or malformed ambient value does not alter the request;
 - a Jina `401` returns `auth_required` / `jina_auth_required` and suggests
-  configuring a key and retrying with `--allow-jina-auth`;
+  configuring a key and retrying with `--allow-jina-auth`. Its machine-readable
+  recovery fields are `next_path: "read-web"` and
+  `error.retry_flag: "--allow-jina-auth"`; this error does not inherit the
+  generic `auth_required → interactive-browser` decoration;
 - a Jina `403` returns a non-overclaiming
   `quota_or_key_missing` / `jina_access_or_quota_denied` error. Its static
   message may mention access policy, balance, or resource limits, but must not
@@ -173,6 +192,10 @@ When the flag is present:
 `--allow-paid` remains exclusively responsible for Parallel fallback. The CLI
 help, schema, README, and every generated adapter describe this distinction and
 warn that authenticated Jina may consume free or prepaid account tokens.
+Only `insufficient_content` is eligible for a new Parallel fallback request.
+Authentication failures, access/balance failures, upstream `429`, and
+`jina_local_rate_limited` never trigger Parallel, even when `--allow-paid` is
+present.
 
 Only the `jina-reader` route changes cache namespaces. New anonymous and
 authenticated requests use separate, versioned namespaces such as
@@ -181,9 +204,23 @@ public route remains `jina-reader`. Both new namespaces deliberately miss
 legacy Jina entries whose keys did not record authentication mode. This
 prevents an anonymous or legacy entry from silently satisfying an invocation
 whose operator explicitly requested authenticated limits, and prevents an
-authenticated result from defining anonymous-mode behavior. X, Reddit, and
-Parallel cache keys remain unchanged. Cache keys never contain the credential
-or a credential fingerprint.
+authenticated result from defining anonymous-mode behavior. Cache keys for X
+and Reddit remain unchanged.
+
+Parallel is a fallback provider rather than a classification route, so its
+successful read-web results do not have an independent legacy cache key.
+Successful fallback envelopes are written under a new shared namespace such as
+`jina-reader:parallel-fallback:v2`, with the Parallel TTL. Both Jina modes
+consult that namespace after their mode-specific lookup misses. A shared
+fallback hit is truthful because the envelope still reports
+`provider: "parallel"` and `cached: true`; it causes no new paid request, so it
+may be reused without `--allow-paid`. `--allow-paid` remains mandatory before
+making a new Parallel request, and `--no-cache` bypasses all three namespaces.
+A shared fallback lock and post-lock cache recheck deduplicate the normal
+concurrent path across anonymous and authenticated modes. The existing bounded
+lock-timeout behavior remains best-effort rather than claiming exactly-once
+paid dispatch.
+Cache keys never contain the credential or a credential fingerprint.
 
 ## Credential Validation
 
@@ -192,20 +229,25 @@ for `JINA_API_KEY`:
 
 - required prefix: `jina_`;
 - total length from 20 through 256 characters;
-- ASCII, printable, and free of whitespace or HTTP header control characters.
+- complete conformance to the
+  [RFC 6750 `b64token` grammar](https://www.rfc-editor.org/rfc/rfc6750.html#section-2.1)
+  used by the Bearer Authorization scheme: ASCII letters, digits, `-`, `.`,
+  `_`, `~`, `+`, and `/`, with `=` allowed only as trailing padding.
 
 Jina's [public API contract](https://api.jina.ai/openapi.json) documents the
-prefix but not a fixed length or suffix alphabet. The Development-vault
-credential matches the current commonly observed shape in a boolean-only
-check, but that observation is not a durable provider contract. The bounded
-length catches obvious misbindings while allowing future formats. The suffix
-is not restricted to an undocumented character class.
+prefix but not a fixed length or Jina-specific suffix alphabet. The suffix
+restriction above comes from the standardized wire grammar for the Bearer
+header, not an observed Jina key shape. The Development-vault credential
+matches the current commonly observed shape in a boolean-only check, but that
+observation is not a durable provider contract. The bounded length catches
+obvious misbindings while allowing future formats.
 
 `env_allowlist.py` keeps its generic provider boundary and dispatches optional
 per-variable validators through a small validator map. Other provider
 credentials retain their existing validation behavior. The audit detector is
-a conservative superset of the Jina validator, including punctuation accepted
-by the header-safe rule.
+a conservative superset of the Jina validator: it covers every accepted
+RFC 6750 character, every accepted length, and longer credential-like values
+without treating the validator's upper bound as a redaction escape.
 
 The state vocabulary remains:
 
@@ -222,34 +264,73 @@ not claim that Jina accepted it.
 opt-in, cache partition, and process-shared rate-limit decision; the Jina
 adapter owns request construction and response classification.
 
-The Jina adapter defaults `ctx["allow_jina_auth"]` to false. A direct adapter
-call without that explicit context therefore remains anonymous and does not
-consult the environment.
+The generic provider context carries only the boolean
+`ctx["allow_jina_auth"]`; it never carries `JINA_API_KEY`, an Authorization
+header, or another secret-derived value. On an authenticated cache miss, the
+routing layer retrieves and validates the credential through the shared
+boundary, keeps it in a Jina-only local variable, consumes the limiter token,
+and passes it to `fetch_jina` through an explicit provider-scoped credential
+argument. That argument is never forwarded to `_maybe_paid_fallback` or
+`fetch_parallel`.
+
+The Jina adapter defaults `ctx["allow_jina_auth"]` to false and its explicit
+credential argument to absent. A direct adapter call without the opt-in remains
+anonymous and does not consult the environment. A direct call that explicitly
+opts in but supplies no credential returns `jina_key_missing`; a supplied
+credential is checked with the same validator before header construction.
 
 The normative authenticated data flow is:
 
 ```text
-versioned cache lookup
+mode-specific cache lookup → shared Parallel-fallback cache lookup
+→ acquire the mode-specific in-flight lock
+→ recheck both caches
 → explicit auth guard
-→ credential retrieval and validation
-→ cross-process bucket consumption
-→ provider dispatch
+→ credential retrieval and validation into a Jina-only local
+→ cross-process bucket initialization and consumption
+→ Jina dispatch
+→ optional shared-lock/recheck/Parallel fallback
+→ provider-specific cache write
+→ release the in-flight lock
 ```
 
-Missing or malformed credentials consume neither limiter capacity nor a
-network request. The production wiring constructs
+Cache hits happen before credential validation, so an authenticated-mode hit
+remains usable if the ambient key was later removed or malformed; a hit spends
+neither a limiter token nor account tokens. Missing or malformed credentials on
+a miss consume neither limiter capacity nor a network request. Two concurrent
+authenticated misses for the same mode and URL share the existing in-flight
+lock and post-lock cache recheck, so the normal successful path performs one
+Jina dispatch and one bucket consumption.
+
+The production wiring constructs
 `TokenBucket(state_dir() / "cost.db", "jina-reader-auth", capacity=20,
 refill_seconds=60)`. The SQLite primitive and a generic `jina-reader` bucket
 declaration exist today; the auth-specific identifier and production
-`read-web` wiring are new. Initialization must reuse the private-directory and
-`0o600` database hardening used by `CostLedger`.
+`read-web` wiring are new.
+
+All users of `cost.db` route cold initialization through one common initializer
+guarded by a sibling `SentinelLock`. The initializer creates the private
+directory, applies the `0o600` database hardening used by `CostLedger`, sets the
+SQLite busy timeout before WAL/schema work, and retries `SQLITE_BUSY` or
+`SQLITE_LOCKED` within a ten-second budget. This serialization covers
+a genuinely absent database and concurrent `CostLedger`, `TokenBucket`, or
+other cost-store constructors; transaction-time bucket updates continue to use
+SQLite `BEGIN IMMEDIATE`.
+
+Limiter initialization, read, or write failure is fail-closed for authenticated
+Jina: return `tool_setup_failed` / `jina_limiter_unavailable` with a static,
+secret-free message and do not contact Jina. Anonymous routing remains
+unaffected.
 
 This is a continuous-refill token bucket: it permits an initial burst of up to
 20 authenticated requests, then restores one token every three seconds, shared
 across separate CLI processes. It is not a promise of at most 20 requests in
 every rolling 60-second interval. Local exhaustion returns `rate_limited` /
 `jina_local_rate_limited` with a retry hint and does not contact Jina. This is a
-burst guard, not a dollar or token-balance guarantee.
+burst guard, not a dollar or token-balance guarantee. It uses wall-clock time:
+backward movement is clamped to zero elapsed time, while a sufficiently large
+forward clock correction can restore at most one full burst. That residual is
+accepted for this local guard and must not be described as a spending cap.
 
 The Jina adapter calls the legacy anonymous client shape:
 
@@ -260,8 +341,9 @@ client.get_text(url, max_bytes=...)
 It adds `extra_headers` only for authenticated requests. This preserves
 anonymous compatibility with injected clients that predate optional headers.
 Authenticated integrations require the header-capable client contract. A
-programmer-level `TypeError` from an incompatible injected client must not be
-relabeled as a Jina provider outage.
+`TypeError` from an authenticated header-capable call returns
+`tool_setup_failed` / `jina_http_client_incompatible` with a static message. It
+must not be relabeled as a provider outage or serialize the exception text.
 
 Provider response classification:
 
@@ -276,7 +358,9 @@ Provider response classification:
 - transport and safety failures: retain their structured mappings.
 
 No result, exception, warning, or evidence may include the credential or the
-complete Authorization header.
+complete Authorization header. Every locally generated failure named above
+uses a static message rather than exception text that could contain request
+headers.
 
 ## Redirect Containment
 
@@ -297,10 +381,17 @@ redirect. The Jina adapter itself constructs only an HTTPS `r.jina.ai` target.
 
 ## Audit Redaction
 
-Audit sanitization scans the original value plus bounded one-pass and two-pass
-percent-decoded views of every audited input, including free-form interactive
-tasks. It never emits a decoded secret. For URL-shaped input it applies the
-same detection to:
+Audit sanitization applies a work-bounded iterative detector to every audited
+input, including free-form interactive tasks. It scans the original value and
+each successive percent-decoded view until decoding is stable or eight passes
+have completed. Percent decoding does not expand the input, so the eight-pass
+limit bounds work. If another decode would still change the value after the
+eighth pass, the complete audit input is replaced with `[redacted]`. No decoded
+view is ever emitted.
+
+The same multi-view detector first scans the complete input, including URL
+scheme, netloc/userinfo, path, query, and fragment. For URL-shaped input it also
+applies detection to:
 
 - individual path segments;
 - query keys and values;
@@ -308,11 +399,13 @@ same detection to:
 
 If any decoded view matches a credential, the complete affected URL component
 is replaced with `[redacted]` and safely re-encoded. If an encoded secret is
-detected in free-form text where an exact source span cannot be mapped safely,
-the complete audit input is replaced with `[redacted]`. A final scan of the
-reassembled value is fail-closed: any remaining match redacts the complete
-input. Detection covers punctuation accepted by validation as well as plain,
-partially encoded, fully encoded, mixed, and double-encoded synthetic
+detected in free-form text, spans structural URL components, or cannot be
+mapped wholly and safely to one raw component, the complete audit input is
+replaced with `[redacted]`. A final fail-closed scan applies the same iterative
+multi-view detector to the complete reassembled value; any remaining match or
+exhausted decode budget redacts the complete input. Detection covers all RFC
+6750 punctuation accepted by validation as well as plain, partially encoded,
+fully encoded, mixed, triple/deeper encoded, and delimiter-spanning synthetic
 fixtures. No test uses the real credential.
 
 ## Diagnostics and Global Installation
@@ -333,10 +426,15 @@ checks `read-web --help` for the flag. An older installation lacking the
 property is reported as `stale_global_install` even if it has the same broad
 v1 schema version and command list.
 
-The verifier must run from the reviewed checkout or candidate virtual
-environment and inspect the PATH-resolved global shim. Invoking an old global
-CLI's own `doctor` is not evidence of freshness because the old process can
-compare its schema with itself.
+`doctor --global-install` gains an optional
+`--global-shim /absolute/path/to/browser-fetch-router` target. The verifier
+reports both the candidate verifier identity and the resolved target identity.
+The PATH-resolved behavior remains available for compatibility, but final
+freshness verification must capture the external shim path before activating
+or prepending the candidate environment and pass that absolute path explicitly.
+This prevents a candidate-first `PATH` from silently checking the candidate
+against itself. Invoking an old global CLI's own `doctor` is not evidence of
+freshness because the old process can compare its schema with itself.
 
 ## Test Strategy
 
@@ -344,32 +442,49 @@ Implementation follows red-green-refactor. Regression tests cover:
 
 1. exact Development-vault registry mapping plus literal and aggregate
    inventory parity;
-2. the full `--allow-jina-auth` × `--allow-paid` flag matrix;
+2. the full `--allow-jina-auth` × `--allow-paid` flag matrix, including proof
+   that the Jina flag on X or Reddit reads no key and consumes no Jina bucket
+   token;
 3. anonymous mode and direct adapter calls ignoring ambient valid and
    malformed values;
-4. authenticated opt-in with missing, malformed, valid, and punctuation-bearing
-   synthetic keys in the documented length range;
+4. authenticated opt-in with missing, malformed, valid, RFC-6750 punctuation,
+   invalid punctuation, and bad-padding synthetic keys in the documented
+   length range;
 5. new anonymous and authenticated Jina namespaces both missing legacy cache
-   entries while non-Jina cache keys remain unchanged;
+   entries; authenticated cache hits surviving a later missing or malformed
+   key; a shared Parallel-fallback namespace and TTL; cross-mode fallback
+   deduplication; and unchanged non-Jina cache keys;
 6. missing or malformed keys consuming neither a bucket token nor a network
-   request;
+   request, plus concurrent same-mode/same-URL misses producing one normal
+   authenticated dispatch and one token consumption;
 7. cross-process `jina-reader-auth` bucket sharing, burst/refill behavior,
-   retry hints, and private state-store permissions;
+   retry hints, backward/forward clock behavior, private state-store
+   permissions, concurrent cold start from an absent database, and fail-closed
+   corrupt/read-only storage behavior;
 8. separate anonymous/authenticated `401`, truthful `403`, local-limit, and
-   upstream `429` handling;
+   upstream `429` handling; `jina_auth_required` points to `read-web` with the
+   retry flag while `jina_login_wall` still points to `interactive-browser`;
+   none of `401`, `403`, local-limit, or `429` invokes Parallel;
 9. anonymous compatibility with clients that do not accept `extra_headers`,
-   plus truthful handling of an incompatible authenticated test client;
-10. plain, partially encoded, fully encoded, mixed, and double-encoded Jina
-    tokens with punctuation in URL paths, query keys/values, fragments, and
+   plus static `jina_http_client_incompatible` handling of an incompatible
+   authenticated test client;
+10. plain, partially encoded, fully encoded, mixed, triple/deeper encoded,
+    decode-budget-exhausting, delimiter-spanning, and userinfo Jina tokens with
+    RFC-6750 punctuation in URL paths, query keys/values, fragments, and
     free-form tasks;
-11. Authorization and Cookie stripping on scheme, host, and effective-port
+11. synthetic request-bearing exceptions, warnings, results, and evidence
+    proving the credential and complete Authorization header never reach
+    stdout, stderr, or `audit.jsonl`;
+12. Authorization and Cookie stripping on scheme, host, and effective-port
     changes, including `A → B → A`;
-12. both flags together with Jina-to-Parallel fallback and proof that no Jina
-    credential reaches the Parallel request;
-13. truthful doctor credential states and the opt-in marker;
-14. a new candidate verifier detecting an old global shim, explicit schema
-    default parity, and `read-web --help` capability;
-15. CLI help, schema, README, contract, implementation-plan, generated-adapter,
+13. both flags together with Jina-to-Parallel fallback and proof that neither
+    the Parallel context nor request receives any Jina credential or
+    Authorization material;
+14. truthful doctor credential states and the opt-in marker;
+15. a new candidate verifier detecting an explicitly targeted old global shim
+    even when the candidate is first on `PATH`, explicit schema default parity,
+    reported verifier/target identities, and `read-web --help` capability;
+16. CLI help, schema, README, contract, implementation-plan, generated-adapter,
     and PR-description parity.
 
 Final verification:
@@ -380,8 +495,9 @@ Final verification:
 - package installation into a temporary environment;
 - the candidate environment's `browser-fetch-router --help` and
   `browser-fetch-router read-web --help`;
-- `python3 -m browser_fetch_router doctor --global-install --json` from the
-  reviewed checkout or candidate environment against the PATH-resolved shim;
+- capture the external shim path before candidate activation, then run
+  `python3 -m browser_fetch_router doctor --global-install --global-shim
+  <external-shim> --json` from the reviewed checkout or candidate environment;
 - one authenticated Jina smoke test only after the local checks pass, with no
   header, key, substring, or key-length output.
 
