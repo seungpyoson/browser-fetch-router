@@ -1,11 +1,9 @@
 from __future__ import annotations
 
+import inspect
 from typing import Any
 
-from browser_fetch_router.env_allowlist import (
-    provider_credential,
-    provider_credential_state,
-)
+from browser_fetch_router.env_allowlist import validate_provider_credential
 from browser_fetch_router.http_client import SafeHttpClient
 from browser_fetch_router.quality import assess_quality
 from browser_fetch_router.url_safety import SafetyError
@@ -17,32 +15,76 @@ def reader_url(url: str) -> str:
     return f"https://r.jina.ai/{url}"
 
 
-def fetch(url: str, ctx: dict[str, Any]) -> dict[str, Any]:
-    client: SafeHttpClient = ctx.get("http_client") or SafeHttpClient()
+def fetch(
+    url: str,
+    ctx: dict[str, Any],
+    *,
+    credential: str | None = None,
+    http_client: object | None = None,
+) -> dict[str, Any]:
+    client = http_client or SafeHttpClient()
     target = reader_url(url)
-    credential_state = provider_credential_state(JINA_API_KEY_ENV)
-    if credential_state == "malformed":
-        provider_credential(JINA_API_KEY_ENV)
-        return _result(
-            "quota_or_key_missing",
-            url=target,
-            error={
-                "code": "jina_key_malformed",
-                "message": "JINA_API_KEY is empty or contains unsupported characters",
-            },
-        )
-    api_key = (
-        provider_credential(JINA_API_KEY_ENV)
-        if credential_state == "configured"
-        else None
-    )
-    headers = {"Authorization": f"Bearer {api_key}"} if api_key else None
+    allow_auth = bool(ctx.get("allow_jina_auth", False))
+
     try:
-        response = client.get_text(
-            target,
-            max_bytes=10_000_000,
-            extra_headers=headers,
-        )
+        if not allow_auth:
+            response = client.get_text(target, max_bytes=10_000_000)
+        else:
+            if credential is None:
+                return _result(
+                    "quota_or_key_missing",
+                    url=target,
+                    error={
+                        "code": "jina_key_missing",
+                        "message": (
+                            "JINA_API_KEY is required for explicit Jina authentication"
+                        ),
+                    },
+                )
+            if not validate_provider_credential(JINA_API_KEY_ENV, credential):
+                return _result(
+                    "quota_or_key_missing",
+                    url=target,
+                    error={
+                        "code": "jina_key_malformed",
+                        "message": "JINA_API_KEY is malformed",
+                    },
+                )
+            headers = {"Authorization": f"Bearer {credential}"}
+            call = client.get_text
+            try:
+                inspect.signature(call).bind(
+                    target,
+                    max_bytes=10_000_000,
+                    extra_headers=headers,
+                )
+            except (TypeError, ValueError):
+                return _result(
+                    "tool_setup_failed",
+                    url=target,
+                    error={
+                        "code": "jina_http_client_incompatible",
+                        "message": (
+                            "Configured HTTP client cannot make authenticated "
+                            "Jina requests"
+                        ),
+                    },
+                )
+            try:
+                response = call(
+                    target,
+                    max_bytes=10_000_000,
+                    extra_headers=headers,
+                )
+            except TypeError:
+                return _result(
+                    "internal_error",
+                    url=target,
+                    error={
+                        "code": "jina_http_client_internal_error",
+                        "message": "HTTP client failed during a Jina request",
+                    },
+                )
     except SafetyError:
         raise
     except Exception:
@@ -54,17 +96,35 @@ def fetch(url: str, ctx: dict[str, Any]) -> dict[str, Any]:
                 "message": "Jina Reader request failed",
             },
         )
-    if response.status_code in {401, 403}:
+    if response.status_code == 401 and not allow_auth:
+        return _result(
+            "auth_required",
+            url=target,
+            error={
+                "code": "jina_auth_required",
+                "http_status": 401,
+                "message": "Jina Reader requires explicit authenticated access",
+                "retry_flag": "--allow-jina-auth",
+            },
+        )
+    if response.status_code == 401:
         return _result(
             "quota_or_key_missing",
             url=target,
             error={
                 "code": "jina_auth_failed",
-                "http_status": response.status_code,
-                "message": (
-                    "Jina Reader rejected the request; configure or verify "
-                    "JINA_API_KEY and account access"
-                ),
+                "http_status": 401,
+                "message": "Jina Reader rejected the configured credential",
+            },
+        )
+    if response.status_code == 403:
+        return _result(
+            "quota_or_key_missing",
+            url=target,
+            error={
+                "code": "jina_access_or_quota_denied",
+                "http_status": 403,
+                "message": "Jina Reader denied access or account quota",
             },
         )
     if response.status_code == 429:

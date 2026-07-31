@@ -140,7 +140,12 @@ def _dispatch_primary(route: str, url: str, ctx: dict[str, Any]) -> dict[str, An
         return fetch_fxtwitter(url, ctx)
     if route == "reddit-json":
         return fetch_reddit(url, ctx)
-    return fetch_jina(url, ctx)
+    return fetch_jina(
+        url,
+        ctx,
+        credential=None,
+        http_client=ctx.get("http_client"),
+    )
 
 
 def _maybe_paid_fallback(primary: dict[str, Any], url: str, route: str, ctx: dict[str, Any]) -> dict[str, Any]:

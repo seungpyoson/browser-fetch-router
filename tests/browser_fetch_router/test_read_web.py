@@ -49,7 +49,7 @@ def test_parallel_requires_allow_paid(monkeypatch, tmp_path):
     monkeypatch.setattr(
         module,
         "fetch_jina",
-        lambda url, ctx: {
+        lambda url, ctx, **kwargs: {
             "status": "insufficient_content",
             "provider": "jina-reader",
             "route": "jina-reader",
@@ -69,7 +69,7 @@ def test_content_is_truncated_with_indicator(monkeypatch, tmp_path):
     monkeypatch.setattr(
         module,
         "fetch_jina",
-        lambda url, ctx: {
+        lambda url, ctx, **kwargs: {
             "status": "ok",
             "content_markdown": "x" * 100,
             "provider": "jina-reader",
@@ -106,7 +106,7 @@ def test_blocked_signal_sets_next_path(monkeypatch, tmp_path):
     monkeypatch.setattr(
         module,
         "fetch_jina",
-        lambda url, ctx: {
+        lambda url, ctx, **kwargs: {
             "status": "blocked_needs_browser",
             "provider": "jina-reader",
             "route": "jina-reader",
@@ -204,7 +204,7 @@ def test_cache_stores_untruncated_so_larger_max_chars_re_reads_full(
     monkeypatch.setattr(
         module,
         "fetch_jina",
-        lambda url, ctx: {
+        lambda url, ctx, **kwargs: {
             "status": "ok",
             "content_markdown": long_content,
             "provider": "jina-reader",
@@ -236,7 +236,7 @@ def test_cache_does_not_record_session_id_in_evidence(monkeypatch, tmp_path):
     monkeypatch.setattr(
         module,
         "fetch_jina",
-        lambda url, ctx: {
+        lambda url, ctx, **kwargs: {
             "status": "ok",
             "content_markdown": "hello world content",
             "provider": "jina-reader",
