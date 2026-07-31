@@ -394,6 +394,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     doctor = sub.add_parser("doctor")
     doctor.add_argument("--global-install", action="store_true")
+    doctor.add_argument("--global-shim")
     doctor.add_argument("--json", action="store_true")
 
     cleanup = sub.add_parser("cleanup")
@@ -473,7 +474,24 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "doctor":
         from browser_fetch_router.doctor import run_doctor
-        return _emit("doctor", handler=lambda: run_doctor(global_install=args.global_install))
+        if args.global_shim is not None:
+            if not args.global_install:
+                return _usage_error(
+                    "doctor",
+                    "--global-shim requires --global-install",
+                )
+            if not os.path.isabs(args.global_shim):
+                return _usage_error(
+                    "doctor",
+                    "--global-shim must be an absolute path",
+                )
+        return _emit(
+            "doctor",
+            handler=lambda: run_doctor(
+                global_install=args.global_install,
+                global_shim=args.global_shim,
+            ),
+        )
 
     if args.command == "read-web":
         from browser_fetch_router.read_web import read_web

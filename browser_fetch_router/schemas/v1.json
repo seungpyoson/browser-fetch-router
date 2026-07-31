@@ -71,7 +71,8 @@
       "type": "object",
       "properties": {
         "--json": { "type": "boolean" },
-        "--global-install": { "type": "boolean", "description": "Verify the real browser-fetch-router shim, schema defaults, and doctor health against this package's expected contract" }
+        "--global-install": { "type": "boolean", "description": "Verify the real browser-fetch-router shim, schema defaults, and doctor health against this package's expected contract" },
+        "--global-shim": { "type": "string", "description": "Absolute path to the external browser-fetch-router shim being verified" }
       }
     },
     "cleanup": {
