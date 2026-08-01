@@ -373,6 +373,10 @@ over-capacity bucket rows return `tool_setup_failed` /
 `jina_limiter_unavailable` with a static, secret-free message and do not contact
 Jina. Exhausting the sentinel or SQLite portion of the common deadline is the
 same fail-closed outcome. Anonymous routing remains unaffected.
+To recover from a persistently invalid row, stop router processes and remove
+only the `provider = 'jina-reader-auth'` row from `token_buckets`; the next
+authenticated invocation recreates it. Do not delete the shared `cost.db`,
+which also contains cost-ledger and circuit-breaker state.
 
 This is a continuous-refill token bucket: it permits an initial burst of up to
 20 authenticated requests, then restores one token every three seconds, shared
@@ -596,8 +600,13 @@ Final verification:
 
 ## Rollout and Failure Handling
 
-The registry remains the single 1Password reference source. If refresh fails,
-the atomic loader preserves the previous cache.
+The registry remains the single 1Password reference source. Atomic replacement
+means the cache is always either the complete old state or the complete new
+state. A failure before replacement leaves the old cache, while a failure
+reported after replacement can leave the complete new cache installed. Any
+nonzero refresh result is therefore ambiguous for rollout purposes: stop and
+retry, and do not treat registry exposure as changed until a refresh exits
+successfully.
 
 The CLI change is backward-compatible: existing invocations remain anonymous.
 Operators opt into account-backed Jina only by adding
@@ -609,7 +618,10 @@ Roll out the default-anonymous CLI capability before enabling the registry
 change broadly. Before either draft PR is marked ready, synchronize its body
 with this design and require both repositories' checks to pass. Rollback is the
 reverse whenever the target router build has not independently proven the
-default-anonymous capability: first disable the registry exposure, refresh the
-generated environment, and restart or unset inherited agent environments; only
-then downgrade the router. Released pre-feature routers ignore `JINA_API_KEY`,
-but this conservative rule also covers custom or intermediate builds.
+default-anonymous capability: first disable the registry exposure, successfully
+refresh the generated environment, and restart or unset inherited agent
+environments; only then downgrade the router. Stop and retry on any refresh
+failure because the previous cache may remain; do not restart agents or
+downgrade until refresh succeeds. Released pre-feature routers ignore
+`JINA_API_KEY`, but this conservative rule also covers custom or intermediate
+builds.

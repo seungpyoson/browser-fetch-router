@@ -439,52 +439,14 @@ def test_ascii_extra_header_passes_through_unchanged():
 
 
 def test_cross_host_redirect_strips_authorization():
-    """A redirect to a different origin must NOT carry the Authorization
-    header to the new host. Same-host redirects keep it."""
-    captured: dict[str, list[bytes]] = {"sends": []}
-    redirect_count = {"n": 0}
-
-    def fake_resolver(host):
-        # Both example.com and other.example resolve to the same public IP for
-        # this test; what matters is the Host header value the client sends.
-        return [ResolvedTarget(hostname=host, ip="93.184.216.34", family="AF_INET")]
-
-    def fake_connector(*a, **kw):
-        if redirect_count["n"] == 0:
-            redirect_count["n"] += 1
-            sock = _FakeSocket(
-                b"HTTP/1.1 302 Found\r\n"
-                b"Location: https://other.example/path\r\n"
-                b"Content-Length: 0\r\n\r\n"
-            )
-        else:
-            sock = _FakeSocket(_ok_response())
-        original = sock.sendall
-
-        def cap(data: bytes) -> None:
-            captured["sends"].append(data)
-            original(data)
-
-        sock.sendall = cap  # type: ignore[method-assign]
-        return sock
-
-    client = SafeHttpClient(resolver=fake_resolver, connector=fake_connector)
-    client.get_text(
+    """A cross-host redirect strips every credential-bearing header."""
+    requests = _redirect_chain_requests(
         "https://example.com/start",
-        extra_headers={
-            "Authorization": "Bearer secret-key",
-            "X-API-Key": "synthetic-provider-key",
-            "X-Browser-Use-API-Key": "synthetic-browser-use-key",
-        },
+        ["https://other.example/path"],
     )
-    # First request had Authorization.
-    assert b"Authorization: Bearer secret-key" in captured["sends"][0]
-    assert b"X-API-Key: synthetic-provider-key" in captured["sends"][0]
-    assert b"X-Browser-Use-API-Key: synthetic-browser-use-key" in captured["sends"][0]
-    # Second request (after cross-host redirect) must NOT.
-    assert b"Authorization:" not in captured["sends"][1]
-    assert b"X-API-Key:" not in captured["sends"][1]
-    assert b"X-Browser-Use-API-Key:" not in captured["sends"][1]
+
+    _assert_sensitive_redirect_headers(requests[0], present=True)
+    _assert_sensitive_redirect_headers(requests[1], present=False)
 
 
 def _redirect_chain_requests(
