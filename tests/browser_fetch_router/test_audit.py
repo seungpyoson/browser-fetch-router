@@ -1,5 +1,32 @@
 """Regression tests for audit-input sanitization."""
-from browser_fetch_router.audit import sanitize_audit_input
+from urllib.parse import quote, unquote
+
+import pytest
+
+from browser_fetch_router.audit import (
+    REDACTED,
+    sanitize_audit_input,
+    sanitize_output_payload,
+)
+
+SYNTHETIC_JINA_TOKEN = "jina_" + "Ab9-._~+/" * 3 + "==="
+
+
+def _encode_layers(value: str, layers: int) -> str:
+    for _ in range(layers):
+        value = quote(value, safe="")
+    return value
+
+
+def _assert_not_recoverable(value: str, forbidden: str) -> None:
+    current = value
+    for _ in range(12):
+        assert forbidden not in current
+        decoded = unquote(current)
+        if decoded == current:
+            return
+        current = decoded
+    pytest.fail("sanitized value remained decodable after bounded inspection")
 
 
 def test_url_with_sensitive_query_keys_redacted():
@@ -39,6 +66,183 @@ def test_natural_language_task_with_secret_still_redacted():
     assert "[redacted]" in out
     # Non-secret prefix preserved.
     assert "delete the file using token" in out
+
+
+def test_jina_api_key_redacted_from_text_and_url_path():
+    token = "jina_" + "x" * 32
+
+    for value in (
+        f"use Jina credential {token} for this request",
+        f"https://example.com/debug/{token}",
+    ):
+        out = sanitize_audit_input(value)
+
+        assert token not in out
+        assert "[redacted]" in out
+
+
+@pytest.mark.parametrize(
+    ("value", "whole_field_redaction"),
+    [
+        (f"use credential {SYNTHETIC_JINA_TOKEN}", False),
+        (
+            "use credential "
+            + SYNTHETIC_JINA_TOKEN.replace("jina_", "jina%5F", 1),
+            False,
+        ),
+        (f"use credential {_encode_layers(SYNTHETIC_JINA_TOKEN, 1)}", False),
+        (f"use credential {_encode_layers(SYNTHETIC_JINA_TOKEN, 2)}", False),
+        (f"use credential {_encode_layers(SYNTHETIC_JINA_TOKEN, 3)}", False),
+        (f"use credential {_encode_layers(SYNTHETIC_JINA_TOKEN, 8)}", False),
+        (f"use credential {_encode_layers(SYNTHETIC_JINA_TOKEN, 9)}", True),
+        (
+            "https://example.com/debug/"
+            + _encode_layers(SYNTHETIC_JINA_TOKEN, 1),
+            False,
+        ),
+        (f"https://example.com/debug/{SYNTHETIC_JINA_TOKEN}", False),
+        (
+            "https://example.com/?next="
+            + _encode_layers(SYNTHETIC_JINA_TOKEN, 2),
+            False,
+        ),
+        (
+            "https://example.com/?"
+            + _encode_layers(SYNTHETIC_JINA_TOKEN, 1)
+            + "=value",
+            False,
+        ),
+        (
+            "https://example.com/#next="
+            + _encode_layers(SYNTHETIC_JINA_TOKEN, 2),
+            False,
+        ),
+        (
+            "https://example.com/#"
+            + _encode_layers(SYNTHETIC_JINA_TOKEN, 2),
+            False,
+        ),
+        (
+            "https://user:"
+            + _encode_layers(SYNTHETIC_JINA_TOKEN, 1)
+            + "@example.com/",
+            True,
+        ),
+    ],
+)
+def test_jina_redaction_covers_punctuation_and_bounded_encoded_views(
+    value,
+    whole_field_redaction,
+):
+    out = sanitize_audit_input(value)
+
+    _assert_not_recoverable(out, SYNTHETIC_JINA_TOKEN)
+    _assert_not_recoverable(
+        out,
+        f"Authorization: Bearer {SYNTHETIC_JINA_TOKEN}",
+    )
+    assert REDACTED in unquote(out)
+    if whole_field_redaction:
+        assert out == REDACTED
+
+
+def test_cli_request_bearing_exception_is_secret_free_everywhere(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    from browser_fetch_router import cli
+
+    authorization = f"Authorization: Bearer {SYNTHETIC_JINA_TOKEN}"
+
+    def boom():
+        raise TypeError(f"synthetic client failed with {authorization}")
+
+    cli._emit(
+        "read-web",
+        url=(
+            "https://example.com/?next="
+            + _encode_layers(SYNTHETIC_JINA_TOKEN, 2)
+        ),
+        handler=boom,
+    )
+    captured = capsys.readouterr()
+    audit_path = (
+        tmp_path / ".local" / "state" / "browser-fetch-router" / "audit.jsonl"
+    )
+    audit_text = audit_path.read_text()
+
+    for output in (captured.out, captured.err, audit_text):
+        _assert_not_recoverable(output, SYNTHETIC_JINA_TOKEN)
+        _assert_not_recoverable(output, authorization)
+
+
+def test_cli_success_payload_is_secret_free_everywhere(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    from browser_fetch_router import cli
+
+    authorization = f"Authorization: Bearer {SYNTHETIC_JINA_TOKEN}"
+    request_url = (
+        "https://example.com/?next="
+        + _encode_layers(SYNTHETIC_JINA_TOKEN, 2)
+    )
+
+    cli._emit(
+        "read-web",
+        url=request_url,
+        handler=lambda: {
+            "status": "ok",
+            "url": request_url,
+            "content_markdown": f"synthetic result: {authorization}",
+            "evidence": {
+                "provider_url": request_url,
+                "request_warning": authorization,
+            },
+            "warnings": [{"message": authorization}],
+        },
+    )
+    captured = capsys.readouterr()
+    audit_path = (
+        tmp_path / ".local" / "state" / "browser-fetch-router" / "audit.jsonl"
+    )
+    audit_text = audit_path.read_text()
+
+    for output in (captured.out, captured.err, audit_text):
+        _assert_not_recoverable(output, SYNTHETIC_JINA_TOKEN)
+        _assert_not_recoverable(output, authorization)
+
+
+def test_output_payload_only_exempts_known_protocol_error_codes():
+    payload = sanitize_output_payload(
+        {
+            "error": {"code": "jina_auth_required"},
+            "future_error": {"code": SYNTHETIC_JINA_TOKEN},
+            "evidence": {"code": SYNTHETIC_JINA_TOKEN},
+        }
+    )
+
+    assert payload["error"]["code"] == "jina_auth_required"
+    assert payload["future_error"]["code"] == REDACTED
+    assert payload["evidence"]["code"] == REDACTED
+
+
+def test_output_payload_does_not_exempt_error_codes_through_sequences():
+    credential_shaped_code = "jina_http_client_internal_error"
+
+    payload = sanitize_output_payload(
+        {
+            "error": [{"code": credential_shaped_code}],
+            "nested": {"error": {"code": [credential_shaped_code]}},
+        }
+    )
+
+    assert payload["error"][0]["code"] == REDACTED
+    assert payload["nested"]["error"]["code"][0] == REDACTED
 
 
 def test_url_with_only_path_question_mark_in_text_handled():

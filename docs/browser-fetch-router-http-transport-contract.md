@@ -74,7 +74,7 @@ Out of scope (intentionally NOT in this contract):
 | **H2** | Every URL passes through `normalize_and_validate_url(allow_loopback=self._loopback_ok)` BEFORE any network. | One canonical URL gate — no per-caller parsing. | `:417` |
 | **H3** | DNS resolved targets ALL pass `is_blocked_ip(allow_loopback=...)`; ANY private/IMDS/link-local answer rejects the hostname. | DNS rebinding defense — public-then-private split must not bypass. | `:503-505` |
 | **H4** | `follow_redirects=False` raises `unexpected_redirect:<code>` on any 3xx. | CDP transport: a real DevTools server never redirects /json. | `:449-452` |
-| **H5** | Cross-host redirect drops `Authorization` AND `Cookie`. | Credential leakage to redirect target. | `:462-469` |
+| **H5** | Any origin-tuple change (scheme, hostname, or effective port) drops `Authorization`, `Proxy-Authorization`, `Cookie`, `X-API-Key`, `X-Browser-Use-API-Key`, and `Api-Key`; stripped headers are never restored on `A → B → A`. | Credential leakage to a redirect target or another service on the same host. | redirect handling in `SafeHttpClient.request` |
 | **H6** | Redirect loop capped at 10 hops; raises `redirect_hop_limit`. | Infinite-loop DoS. | `:433, :484` |
 | **H7** | 301/302/303 coerce method → GET, drop body, drop `Content-*` headers. | Matches curl/browsers; body is gone. | `:473-481` |
 | **H8** | 307/308 preserve method AND body. | RFC 7231 — PUT-as-PUT semantics. | (implicit, no override) |

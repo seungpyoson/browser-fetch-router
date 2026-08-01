@@ -4,6 +4,7 @@ These exercise the pinning logic with a fake resolver and fake connector so
 they need no network. Live integration coverage is in the acceptance suite.
 """
 import io
+from urllib.parse import unquote
 
 import pytest
 
@@ -129,6 +130,26 @@ def test_strict_side_effect_blocks_before_request():
             side_effect_policy=SideEffectPolicy(strict=True),
         )
     assert called["connector"] is False
+
+
+def test_side_effect_warning_redacts_secret_shaped_url(capsys):
+    token = "jina_" + "A" * 24
+
+    def fake_resolver(host):
+        return [ResolvedTarget(hostname=host, ip="93.184.216.34", family="AF_INET")]
+
+    client = SafeHttpClient(
+        resolver=fake_resolver,
+        connector=lambda *_args, **_kwargs: _FakeSocket(_ok_response()),
+    )
+    response = client.get_text(
+        f"https://example.com/reset?token={token}",
+    )
+    captured = capsys.readouterr()
+
+    assert response.status_code == 200
+    assert token not in captured.err
+    assert "[redacted]" in unquote(captured.err)
 
 
 def test_redirect_to_private_blocks():
@@ -418,44 +439,118 @@ def test_ascii_extra_header_passes_through_unchanged():
 
 
 def test_cross_host_redirect_strips_authorization():
-    """A redirect to a different origin must NOT carry the Authorization
-    header to the new host. Same-host redirects keep it."""
-    captured: dict[str, list[bytes]] = {"sends": []}
-    redirect_count = {"n": 0}
+    """A cross-host redirect strips every credential-bearing header."""
+    requests = _redirect_chain_requests(
+        "https://example.com/start",
+        ["https://other.example/path"],
+    )
+
+    _assert_sensitive_redirect_headers(requests[0], present=True)
+    _assert_sensitive_redirect_headers(requests[1], present=False)
+
+
+def _redirect_chain_requests(
+    start_url: str,
+    locations: list[str],
+    *,
+    loopback_ok: bool = False,
+) -> list[bytes]:
+    sockets: list[_FakeSocket] = []
+    hop = {"index": 0}
 
     def fake_resolver(host):
-        # Both example.com and other.example resolve to the same public IP for
-        # this test; what matters is the Host header value the client sends.
-        return [ResolvedTarget(hostname=host, ip="93.184.216.34", family="AF_INET")]
+        return [
+            ResolvedTarget(
+                hostname=host,
+                ip="93.184.216.34",
+                family="AF_INET",
+            )
+        ]
 
-    def fake_connector(*a, **kw):
-        if redirect_count["n"] == 0:
-            redirect_count["n"] += 1
-            sock = _FakeSocket(
+    def fake_connector(*_args, **_kwargs):
+        index = hop["index"]
+        hop["index"] += 1
+        if index < len(locations):
+            response = (
                 b"HTTP/1.1 302 Found\r\n"
-                b"Location: https://other.example/path\r\n"
-                b"Content-Length: 0\r\n\r\n"
+                + f"Location: {locations[index]}\r\n".encode()
+                + b"Content-Length: 0\r\n\r\n"
             )
         else:
-            sock = _FakeSocket(_ok_response())
-        original = sock.sendall
+            response = _ok_response()
+        socket = _FakeSocket(response)
+        sockets.append(socket)
+        return socket
 
-        def cap(data: bytes) -> None:
-            captured["sends"].append(data)
-            original(data)
-
-        sock.sendall = cap  # type: ignore[method-assign]
-        return sock
-
-    client = SafeHttpClient(resolver=fake_resolver, connector=fake_connector)
-    client.get_text(
-        "https://example.com/start",
-        extra_headers={"Authorization": "Bearer secret-key"},
+    client = SafeHttpClient(
+        resolver=fake_resolver,
+        connector=fake_connector,
+        loopback_ok=loopback_ok,
     )
-    # First request had Authorization.
-    assert b"Authorization: Bearer secret-key" in captured["sends"][0]
-    # Second request (after cross-host redirect) must NOT.
-    assert b"Authorization:" not in captured["sends"][1]
+    client.get_text(
+        start_url,
+        extra_headers={
+            "Authorization": "Bearer synthetic-secret",
+            "Proxy-Authorization": "Basic synthetic-proxy-secret",
+            "Cookie": "session=synthetic",
+            "X-API-Key": "synthetic-provider-key",
+            "X-Browser-Use-API-Key": "synthetic-browser-use-key",
+            "Api-Key": "synthetic-generic-key",
+        },
+    )
+    return [b"".join(socket.sent) for socket in sockets]
+
+
+_SENSITIVE_REDIRECT_HEADER_LINES = (
+    b"Authorization: Bearer synthetic-secret\r\n",
+    b"Proxy-Authorization: Basic synthetic-proxy-secret\r\n",
+    b"Cookie: session=synthetic\r\n",
+    b"X-API-Key: synthetic-provider-key\r\n",
+    b"X-Browser-Use-API-Key: synthetic-browser-use-key\r\n",
+    b"Api-Key: synthetic-generic-key\r\n",
+)
+
+
+def _assert_sensitive_redirect_headers(request: bytes, *, present: bool) -> None:
+    for header_line in _SENSITIVE_REDIRECT_HEADER_LINES:
+        assert (header_line in request) is present
+
+
+def test_same_host_https_to_http_redirect_strips_sensitive_headers(monkeypatch):
+    monkeypatch.setenv("BFR_ALLOW_HTTPS_DOWNGRADE", "true")
+
+    requests = _redirect_chain_requests(
+        "https://a.example/start",
+        ["http://a.example/next"],
+    )
+
+    _assert_sensitive_redirect_headers(requests[0], present=True)
+    _assert_sensitive_redirect_headers(requests[1], present=False)
+
+
+def test_same_host_port_change_strips_sensitive_headers():
+    requests = _redirect_chain_requests(
+        "https://a.example:8443/start",
+        ["https://a.example:443/next"],
+        loopback_ok=True,
+    )
+
+    _assert_sensitive_redirect_headers(requests[0], present=True)
+    _assert_sensitive_redirect_headers(requests[1], present=False)
+
+
+def test_sensitive_headers_are_not_restored_on_a_to_b_to_a_redirect():
+    requests = _redirect_chain_requests(
+        "https://a.example/start",
+        [
+            "https://b.example/middle",
+            "https://a.example/return",
+        ],
+    )
+
+    _assert_sensitive_redirect_headers(requests[0], present=True)
+    for request in requests[1:]:
+        _assert_sensitive_redirect_headers(request, present=False)
 
 
 def test_307_redirect_preserves_method_and_body():

@@ -1,10 +1,15 @@
 from __future__ import annotations
 
 import os
+import re
+from typing import Literal
+
+ProviderCredentialState = Literal["missing", "malformed", "configured"]
 
 # Provider keys we may expose downstream when explicitly required.
 KNOWN_PROVIDER_KEYS = frozenset({
     "PARALLEL_API_KEY",
+    "JINA_API_KEY",
     "BROWSERBASE_API_KEY",
     "BROWSER_USE_API_KEY",
 })
@@ -54,36 +59,75 @@ SAFE_BASE_ENV_KEYS = frozenset({
 # signal.
 _WARNED_MALFORMED_CREDS: set[str] = set()
 
+_BEARER_TOKEN_RE = re.compile(r"[A-Za-z0-9._~+/-]+=*\Z")
+
+
+def _valid_jina_api_key(value: str) -> bool:
+    # Jina's current error prose mentions a 65-character shape, but that is
+    # not treated as a durable client-side contract.
+    return (
+        20 <= len(value) <= 256
+        and value.startswith("jina_")
+        and _BEARER_TOKEN_RE.fullmatch(value) is not None
+    )
+
+
+_PROVIDER_CREDENTIAL_VALIDATORS = {
+    "JINA_API_KEY": _valid_jina_api_key,
+}
+
+
+def validate_provider_credential(env_var: str, value: str) -> bool:
+    if not value or not value.isascii() or not value.isprintable():
+        return False
+    validator = _PROVIDER_CREDENTIAL_VALIDATORS.get(env_var)
+    return validator(value) if validator is not None else True
+
+
+def _provider_credential_value_and_state(
+    env_var: str,
+) -> tuple[str | None, ProviderCredentialState]:
+    if env_var not in os.environ:
+        return None, "missing"
+    value = os.environ[env_var]
+    if not validate_provider_credential(env_var, value):
+        return None, "malformed"
+    return value, "configured"
+
+
+def provider_credential_state(env_var: str) -> ProviderCredentialState:
+    """Report whether a provider credential is absent, malformed, or usable.
+
+    This check is side-effect free so diagnostics can report local
+    configuration without emitting warnings or exposing the credential.
+    """
+    _value, state = _provider_credential_value_and_state(env_var)
+    return state
+
 
 def provider_credential(env_var: str) -> str | None:
-    """Read a provider credential from the environment, treating malformed
-    bytes as missing.
+    """Read a provider credential, treating empty or malformed values as missing.
 
-    A credential containing non-ASCII or non-printable bytes (typo, copy-
-    paste artifact, leftover BOM, etc.) cannot be safely placed in an HTTP
-    `Authorization` header — the validator in `_validate_extra_headers`
-    rightly rejects it with `HostHeaderSmuggling`, which would propagate
-    to the user as `unsafe_url_blocked` (exit 4) and falsely blame their
-    URL for a config error. Validating at the read boundary instead
-    routes the failure through the existing `quota_or_key_missing`
-    path with a stderr warning that explains why a present env var is
-    being treated as unset. Single source of truth across providers.
+    An empty credential, or one containing non-ASCII or non-printable bytes
+    (typo, copy-paste artifact, leftover BOM, etc.), cannot be safely placed
+    in an HTTP `Authorization` header. Validating at the read boundary avoids
+    misclassifying credential configuration as an unsafe URL.
 
     Warnings are deduplicated per-process via `_WARNED_MALFORMED_CREDS`
     so a provider that calls this function multiple times in a single
     invocation (retry, doctor probe, fallback) only surfaces the warning
     once.
     """
-    value = os.environ.get(env_var)
-    if not value:
+    value, state = _provider_credential_value_and_state(env_var)
+    if state == "missing":
         return None
-    if not value.isascii() or not value.isprintable():
+    if state == "malformed":
         if env_var not in _WARNED_MALFORMED_CREDS:
             import sys
 
             sys.stderr.write(
-                f"[bfr] warning: {env_var} contains non-ASCII or non-printable "
-                f"bytes; treating as unset\n"
+                f"[bfr] warning: {env_var} is empty or malformed; "
+                "treating as unset\n"
             )
             _WARNED_MALFORMED_CREDS.add(env_var)
         return None

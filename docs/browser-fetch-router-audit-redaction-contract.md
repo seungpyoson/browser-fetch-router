@@ -5,8 +5,9 @@ logging" in the `browser_fetch_router` package. Every event written to
 `audit.jsonl` MUST pass through `audit.sanitize_audit_input` for any
 URL-or-task field, AND `audit.SECRET_TEXT_PATTERNS` MUST cover every
 credential format an agent might inadvertently include in a free-form
-task string. This file enumerates the invariants and the corpus that
-drives pattern completeness.
+task string. Every result envelope bound for stdout or `read-web` cache storage
+MUST also pass through `audit.sanitize_output_payload`. This file enumerates the
+invariants and the corpus that drives pattern completeness.
 
 The companion file
 `tests/browser_fetch_router/test_round17_replication.py` contains the
@@ -71,11 +72,14 @@ Out of scope:
 | ID | Invariant | Why | Verified at |
 |---|---|---|---|
 | **R1** | Every URL-or-task event field passes through `sanitize_audit_input` before reaching `append_durable_line` | Single chokepoint — bypass = leak | `audit.append_audit:99-100` |
-| **R2** | `SECRET_TEXT_PATTERNS` redacts every entry in the corpus (Bearer, OpenAI sk-, Slack xox, JWT, AWS AKIA, GitHub gh{psoru}_, GitHub fine-grained, Stripe live/test, GitLab, Sendgrid, Google AIza, Twilio SK/AC) | Corpus IS the contract — adding a new format means adding to BOTH the corpus and the patterns | `tests/.../test_round17_replication.py::MODERN_SECRET_TOKENS` + `test_audit.py` |
+| **R2** | `SECRET_TEXT_PATTERNS` redacts every entry in the corpus (Bearer, OpenAI sk-, Jina `jina_`, Slack xox, JWT, AWS AKIA, GitHub gh{psoru}_, GitHub fine-grained, Stripe live/test, GitLab, Sendgrid, Google AIza, Twilio SK/AC) | Corpus IS the contract — adding a new format means adding to BOTH the corpus and the patterns | `tests/.../test_round17_replication.py::MODERN_SECRET_TOKENS` + `test_audit.py` |
 | **R3** | URL-shape detection (scheme + netloc) gates URL-style redaction so free-form task strings (interactive-browser) aren't mis-parsed by `urlsplit` | Without the gate, `urlunsplit` percent-encodes parts of a sentence as if it were a URL path | `audit.sanitize_audit_input:65-66` |
 | **R4** | Sensitive query keys (`token`, `signature`, `code`, `state`, `access_token`, etc.) redact the VALUE; the KEY survives so the forensic record shows "an access_token was here" | Forensic signal preserved without leaking secret | `audit.SENSITIVE_QUERY_KEYS` |
 | **R5** | Fragment redaction matches the query-key set (OAuth implicit-flow lands tokens in `#`); fragment treated as parameter-shaped only when it contains `=` | Without fragment redaction, implicit-flow tokens land in audit | `audit.sanitize_audit_input:79-83` |
 | **R6** | Append-side guarantees (atomic line write, fsync durability, 0o600 mode) come from `paths.append_durable_line` — audit MUST route through it, not inline `os.open(O_APPEND)` | Cross-subsystem invariant — covered by persistence contract C/D/E | persistence contract; static guard `test_no_adhoc_persistent_writes` |
+| **R7** | Plaintext and percent-decoded views are scanned to stability within eight passes; exhaustion or an unmappable whole-input match redacts the complete field | Deeply encoded or delimiter-spanning credentials must fail closed without emitting decoded material | `test_audit.py` encoded-view corpus |
+| **R8** | `sanitize_output_payload` recursively scrubs strings, URL fields, evidence, errors, and cached result bodies; only exact allowlisted scalar values at the root `error.code` path bypass Jina-shaped matching, and sequence traversal invalidates that path | A generic or sequence-nested field named `code` cannot become a credential escape | `test_output_payload_only_exempts_known_protocol_error_codes`, `test_output_payload_does_not_exempt_error_codes_through_sequences`, and read-web cache tests |
+| **R9** | Argparse/usage envelopes and URL-bearing stderr warnings use the same sanitizer before emission | Alternate CLI and warning paths must not bypass the normal envelope chokepoint | CLI-contract and HTTP-client warning tests |
 
 ## Token corpus (round-17 baseline)
 
@@ -87,6 +91,7 @@ Adding a new format MUST add an entry here AND a pattern below.
 |---|---|---|
 | Bearer | `Bearer xxxxx` | `Bearer\s+\S+` (case-insensitive) |
 | OpenAI | `sk-...` (≥20 chars) | `sk-[A-Za-z0-9_\-]{20,}` |
+| Jina | `jina_...` (≥15 suffix chars; conservative superset of accepted Bearer syntax) | `jina_[A-Za-z0-9._~+/\-=]{15,}` |
 | Slack | `xoxb-...`, `xoxp-...`, `xoxa-...`, `xoxr-...`, `xoxs-...` | `xox[bpars]-[A-Za-z0-9-]+` |
 | JWT | `eyJ.A.B` | `eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+` |
 | AWS access key | `AKIA<16 upper>` | `AKIA[0-9A-Z]{16}` |
@@ -110,9 +115,11 @@ Adding a new format MUST add an entry here AND a pattern below.
    `audit.py`. Match the published spec exactly — too-broad regexes
    false-positive on harmless strings; too-narrow ones miss real
    tokens.
-3. Add a row to the **Token corpus** table above with the format
+3. Ensure the redaction pattern is a conservative superset of any local
+   credential validator, including accepted punctuation and encoded views.
+4. Add a row to the **Token corpus** table above with the format
    name, sample shape, and the regex.
-4. Run the contract suite — the parametrized test
+5. Run the contract suite — the parametrized test
    `test_class_a_modern_secret_formats_redacted` now exercises the
    new format. The test fails until the pattern matches.
 
@@ -149,7 +156,8 @@ pattern instead.
 - **Audit-log rotation.** Operators handle external rotation of
   `audit.jsonl` (invariant H of the persistence contract).
   `doctor.py` warns at 100 MB.
-- **Proactive credential scanning of cached HTML responses.** Cache
-  entries store provider responses verbatim — if a public webpage
-  embeds a leaked credential, the cache stores it. The audit log
-  redacts the URL/task fields only; the body bytes are out of scope.
+- **Non-`read-web` artifact bodies.** Successful `read-web` envelopes are
+  recursively scrubbed before cache writes and stdout, including
+  `content_markdown` and evidence. Raw user-tab or interactive-browser
+  artifacts have separate retention contracts and are not stored in the
+  read-web cache.

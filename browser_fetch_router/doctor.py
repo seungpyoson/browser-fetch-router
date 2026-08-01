@@ -2,19 +2,18 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import stat
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
+from browser_fetch_router.env_allowlist import provider_credential_state
 from browser_fetch_router.paths import cache_dir, config_dir, ensure_all_dirs, state_dir
 from browser_fetch_router.schema import envelope, schema_payload
 
-GLOBAL_INSTALL_REINSTALL_INSTRUCTION = (
-    "Reinstall the reviewed branch into the global environment, for example "
-    "`pipx reinstall --force .`, then rerun doctor --global-install."
-)
 SAFE_GLOBAL_ENV_KEYS = {
     "HOME",
     "PATH",
@@ -27,6 +26,30 @@ SAFE_GLOBAL_ENV_KEYS = {
 }
 
 
+def _global_install_reinstall_instruction() -> str:
+    package_root = Path(__file__).resolve().parents[1]
+    if (package_root / "pyproject.toml").is_file():
+        install_target = shlex.quote(str(package_root))
+    else:
+        install_target = '"$reviewed_checkout_root"'
+    return (
+        "Reinstall the reviewed checkout into the global environment with "
+        f"`pipx install --force {install_target}`, then rerun "
+        "doctor --global-install with the captured absolute --global-shim "
+        "path."
+    )
+
+
+def _provider_evidence() -> dict[str, dict[str, object]]:
+    jina_state = provider_credential_state("JINA_API_KEY")
+    return {
+        "jina-reader": {
+            "credential_state": jina_state,
+            "authenticated_opt_in_required": True,
+        }
+    }
+
+
 def _too_permissive(path: Path) -> bool:
     if not path.exists():
         return False
@@ -34,7 +57,21 @@ def _too_permissive(path: Path) -> bool:
     return bool(mode & 0o077)
 
 
-def run_doctor(*, global_install: bool = False) -> dict[str, object]:
+def _candidate_identity() -> dict[str, str]:
+    main_module = sys.modules.get("__main__")
+    invoked_file = getattr(main_module, "__file__", None) or sys.argv[0]
+    return {
+        "executable": str(Path(invoked_file).resolve()),
+        "module_file": str(Path(__file__).resolve()),
+        "package_root": str(Path(__file__).resolve().parents[1]),
+    }
+
+
+def run_doctor(
+    *,
+    global_install: bool = False,
+    global_shim: str | None = None,
+) -> dict[str, object]:
     paths = ensure_all_dirs()
     checked = [
         state_dir(),
@@ -55,18 +92,28 @@ def run_doctor(*, global_install: bool = False) -> dict[str, object]:
         for entry in cache_dir().rglob("*"):
             if entry.is_file() and (stat.S_IMODE(entry.stat().st_mode) & 0o033):
                 cache_warn.append(str(entry))
-    evidence: dict[str, Any] = {"paths": paths}
+    evidence: dict[str, Any] = {
+        "paths": paths,
+        "providers": _provider_evidence(),
+        "installation": _candidate_identity(),
+    }
     if global_install:
-        global_result = verify_global_install()
+        global_result = verify_global_install(global_shim=global_shim)
         evidence["global_install"] = global_result["evidence"]
         if not global_result["ok"]:
+            error_code = global_result.get(
+                "error_code",
+                "stale_global_install",
+            )
+            error: dict[str, Any] = {"code": error_code}
+            if error_code == "stale_global_install":
+                error["reinstall_instruction"] = (
+                    _global_install_reinstall_instruction()
+                )
             return envelope(
                 command="doctor",
                 status="tool_setup_failed",
-                error={
-                    "code": "stale_global_install",
-                    "reinstall_instruction": GLOBAL_INSTALL_REINSTALL_INSTRUCTION,
-                },
+                error=error,
                 evidence=evidence,
             )
     payload = envelope(command="doctor", status="ok", evidence=evidence)
@@ -77,17 +124,36 @@ def run_doctor(*, global_install: bool = False) -> dict[str, object]:
     return payload
 
 
-def verify_global_install(command: str = "browser-fetch-router") -> dict[str, Any]:
-    shim = shutil.which(command)
+def verify_global_install(
+    command: str = "browser-fetch-router",
+    *,
+    global_shim: str | None = None,
+) -> dict[str, Any]:
+    candidate = _candidate_identity()
+    if global_shim is not None:
+        requested_path = Path(global_shim)
+        shim = str(requested_path) if requested_path.is_absolute() else None
+    else:
+        shim = shutil.which(command)
     evidence: dict[str, Any] = {
         "command": command,
         "shim_path": shim,
         "symlink_target": None,
+        "candidate": candidate,
+        "target": {
+            "requested": global_shim or command,
+            "executable": shim,
+            "resolved_executable": (
+                str(Path(shim).resolve()) if shim is not None else None
+            ),
+            "package_root": None,
+        },
         "schema_version": None,
         "schema_defaults": {},
         "schema_mismatches": [],
         "command_mismatches": [],
         "doctor_status": None,
+        "read_web_help_has_allow_jina_auth": False,
     }
     if not shim:
         evidence["command_mismatches"].append({
@@ -99,6 +165,13 @@ def verify_global_install(command: str = "browser-fetch-router") -> dict[str, An
     shim_path = Path(shim)
     if shim_path.is_symlink():
         evidence["symlink_target"] = str(shim_path.resolve())
+
+    if Path(shim).resolve() == Path(candidate["executable"]).resolve():
+        return {
+            "ok": False,
+            "error_code": "global_install_self_verification",
+            "evidence": evidence,
+        }
 
     expected = _expected_global_schema_contract()
     help_result = _run_global_command([shim, "--help"])
@@ -116,6 +189,27 @@ def verify_global_install(command: str = "browser-fetch-router") -> dict[str, An
                 "path": "--help.commands",
                 "expected": expected["commands"],
                 "actual_missing": missing,
+            })
+
+    read_web_help_result = _run_global_command(
+        [shim, "read-web", "--help"]
+    )
+    if read_web_help_result["returncode"] != 0:
+        evidence["command_mismatches"].append({
+            "path": "read-web.--help",
+            "expected": 0,
+            "actual": read_web_help_result["returncode"],
+        })
+    else:
+        has_auth_flag = (
+            "--allow-jina-auth" in read_web_help_result["stdout"]
+        )
+        evidence["read_web_help_has_allow_jina_auth"] = has_auth_flag
+        if not has_auth_flag:
+            evidence["command_mismatches"].append({
+                "path": "read-web.--help.--allow-jina-auth",
+                "expected": True,
+                "actual": False,
             })
 
     schema_result = _run_global_command([shim, "schema", "--json"])
@@ -151,12 +245,37 @@ def verify_global_install(command: str = "browser-fetch-router") -> dict[str, An
     doctor_payload = _load_json(doctor_result["stdout"])
     if doctor_payload:
         evidence["doctor_status"] = doctor_payload.get("status")
+        doctor_evidence = doctor_payload.get("evidence")
+        if isinstance(doctor_evidence, dict):
+            installation = doctor_evidence.get("installation")
+            if isinstance(installation, dict):
+                package_root = installation.get("package_root")
+                if isinstance(package_root, str):
+                    evidence["target"]["package_root"] = package_root
     if evidence["doctor_status"] != "ok":
         evidence["command_mismatches"].append({
             "path": "doctor.status",
             "expected": "ok",
             "actual": evidence["doctor_status"],
         })
+
+    target_package_root = evidence["target"]["package_root"]
+    if not isinstance(target_package_root, str) or not target_package_root:
+        evidence["command_mismatches"].append({
+            "path": "doctor.evidence.installation.package_root",
+            "expected": "reported",
+            "actual": target_package_root,
+        })
+    if (
+        isinstance(target_package_root, str)
+        and Path(target_package_root).resolve()
+        == Path(candidate["package_root"]).resolve()
+    ):
+        return {
+            "ok": False,
+            "error_code": "global_install_self_verification",
+            "evidence": evidence,
+        }
 
     ok = not evidence["schema_mismatches"] and not evidence["command_mismatches"]
     return {"ok": ok, "evidence": evidence}
@@ -203,9 +322,6 @@ def _global_schema_contract(payload: dict[str, Any]) -> dict[str, Any]:
     interactive = command_flags.get("interactive-browser")
     if not isinstance(interactive, dict):
         interactive = {}
-    properties = interactive.get("properties")
-    if not isinstance(properties, dict):
-        properties = {}
     provider_capabilities = interactive.get("providerCapabilities") or []
     provider_statuses = {
         item.get("id"): item.get("status")
@@ -213,7 +329,13 @@ def _global_schema_contract(payload: dict[str, Any]) -> dict[str, Any]:
         if isinstance(item, dict)
     }
 
-    def default_for(flag: str) -> Any:
+    def default_for(command_name: str, flag: str) -> Any:
+        command_schema = command_flags.get(command_name)
+        if not isinstance(command_schema, dict):
+            return None
+        properties = command_schema.get("properties")
+        if not isinstance(properties, dict):
+            return None
         flag_schema = properties.get(flag)
         return flag_schema.get("default") if isinstance(flag_schema, dict) else None
 
@@ -221,8 +343,18 @@ def _global_schema_contract(payload: dict[str, Any]) -> dict[str, Any]:
         "schema_version": payload.get("schema_version"),
         "commands": payload.get("commands") if isinstance(payload.get("commands"), list) else [],
         "schema_defaults": {
-            "interactive-browser.--max-cost-usd": default_for("--max-cost-usd"),
-            "interactive-browser.--max-steps": default_for("--max-steps"),
+            "read-web.--allow-jina-auth": default_for(
+                "read-web",
+                "--allow-jina-auth",
+            ),
+            "interactive-browser.--max-cost-usd": default_for(
+                "interactive-browser",
+                "--max-cost-usd",
+            ),
+            "interactive-browser.--max-steps": default_for(
+                "interactive-browser",
+                "--max-steps",
+            ),
             "interactive-browser.provider.cloud.status": provider_statuses.get("cloud"),
             "interactive-browser.provider.browserbase.status": provider_statuses.get(
                 "browserbase"

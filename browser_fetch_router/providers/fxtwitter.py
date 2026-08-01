@@ -14,14 +14,19 @@ def reader_url(x_url: str) -> str:
     return urlunsplit(("https", "api.fxtwitter.com", parsed.path, parsed.query, ""))
 
 
-def fetch(url: str, ctx: dict[str, Any]) -> dict[str, Any]:
+def fetch(
+    url: str,
+    ctx: dict[str, Any],
+    *,
+    http_client: object | None = None,
+) -> dict[str, Any]:
     """Fetch an X/Twitter status via FxTwitter and shape the result.
 
     SafetyError (SSRF / host-header smuggling / redirect-validation) MUST
     propagate so the orchestrator returns `unsafe_url_blocked` (exit 4)
     instead of `provider_unavailable` (exit 1).
     """
-    client: SafeHttpClient = ctx.get("http_client") or SafeHttpClient()
+    client = http_client or ctx.get("http_client") or SafeHttpClient()
     target = reader_url(url)
     try:
         response = client.get_text(target, max_bytes=2_000_000)

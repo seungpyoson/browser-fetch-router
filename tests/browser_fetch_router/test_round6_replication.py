@@ -26,9 +26,8 @@ Disproved-by-inspection / contested:
                   status → safe (envelope() always serializable)
   r6-disp-k09:    .lock.json glob match → safe (sentinel files use
                   `.{session}.lock` extension, not `.json`)
-  r6-g05 LOW:     Paid-fallback parallel cached under jina-reader TTL
-                  (600s vs parallel's 3600s) — design question, asserted
-                  as observed behavior so a future change is loud.
+  r6-g05 LOW:     Paid-fallback Parallel result uses the producing-provider
+                  TTL in the shared, mode-independent fallback namespace.
 """
 from __future__ import annotations
 
@@ -1212,22 +1211,17 @@ def test_r6_disprove_k09_lock_file_extension_does_not_match_json_glob(tmp_path):
 
 
 # ============================================================
-# r6-g05 LOW — paid-fallback parallel result uses jina-reader TTL
+# r6-g05 LOW — paid fallback uses shared namespace and Parallel TTL
 # ============================================================
 
 
-def test_r6_g05_paid_fallback_cached_with_classification_route_ttl(
+def test_r6_g05_paid_fallback_cached_in_shared_namespace_with_parallel_ttl(
     tmp_path, monkeypatch
 ):
     """When jina returns insufficient_content and Parallel succeeds via
-    --allow-paid, the result is cached under the cache_key(jina-reader, url)
-    with ROUTE_TTLS["jina-reader"] = 600s, NOT ROUTE_TTLS["parallel"] = 3600s.
-    Cost impact: paid Parallel calls revalidated 6x more often than its
-    native TTL.
-
-    Whether this is a bug or intentional is a design call (GLM ruled
-    intentional, GPT/DeepSeek flagged). Test asserts OBSERVED behavior so
-    any future change is loud.
+    --allow-paid, the result is cached in the mode-independent shared
+    fallback namespace with Parallel's 3600-second TTL. This lets anonymous
+    and authenticated Jina modes reuse the same already-paid result.
     """
     from browser_fetch_router import read_web
 
@@ -1239,7 +1233,7 @@ def test_r6_g05_paid_fallback_cached_with_classification_route_ttl(
     monkeypatch.setattr(
         read_web,
         "fetch_jina",
-        lambda url, ctx: {
+        lambda url, ctx, **_kwargs: {
             "status": "insufficient_content",
             "provider": "jina",
             "evidence": {"quality": "low"},
@@ -1248,7 +1242,7 @@ def test_r6_g05_paid_fallback_cached_with_classification_route_ttl(
     monkeypatch.setattr(
         read_web,
         "fetch_parallel",
-        lambda url, ctx: {
+        lambda url, ctx, **_kwargs: {
             "status": "ok",
             "provider": "parallel",
             "title": "T",
@@ -1283,10 +1277,11 @@ def test_r6_g05_paid_fallback_cached_with_classification_route_ttl(
     calls = captured.get("calls") or []
     assert calls, "no cache write captured"
     last = calls[-1]
-    # Round-6 r6-g05 fix: TTL now reflects the actual PROVIDER that
-    # produced the result (parallel = 3600s), not the URL classification
-    # route (jina-reader = 600s). The cache key stays keyed on
-    # classification route so subsequent reads dedupe correctly.
+    expected_key = cache_mod.cache_key(
+        read_web.JINA_PARALLEL_CACHE_NAMESPACE,
+        "https://example.com/article",
+    )
+    assert last["key"] == expected_key
     assert last["provider"] == "parallel"
     assert last["route"] == "jina-reader"
     assert last["ttl"] == 3600  # ROUTE_TTLS["parallel"]

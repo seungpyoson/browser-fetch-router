@@ -23,6 +23,14 @@ BFR_AGENT=<agent-name> BFR_SESSION_ID="$session_id" \
 
 Optional flags: `--no-cache`, `--allow-paid`, `--strict-side-effects`, `--allow-side-effects`, `--max-chars N`. Side-effects flags (`--strict-side-effects`, `--allow-side-effects`) are read-web-specific and govern background writes such as cache persistence; they have no analogue on `read-user-tabs` or `interactive-browser`.
 
+## Jina Authentication
+
+- The default is anonymous, even when an ambient `JINA_API_KEY` exists.
+- If the result reports `jina_auth_required`, retry only with explicit consent: `browser-fetch-router read-web <url> --allow-jina-auth --json`.
+- Authenticated Jina may consume free or prepaid account tokens.
+- `--allow-paid` controls only a new Parallel fallback; it does not authorize Jina authentication.
+- This skill must not read or embed the credential; the shared CLI owns provider policy and credential use.
+
 ## Diagnostics
 
 If a CLI call fails with exit code `3` (`tool_setup_failed`) or `70` (`internal_error`), run `browser-fetch-router doctor --json` for setup/health diagnostics, or `browser-fetch-router schema --json` to inspect the structured-output schema.

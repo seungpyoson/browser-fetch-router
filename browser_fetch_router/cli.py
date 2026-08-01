@@ -6,7 +6,11 @@ import os
 import sys
 from collections.abc import Sequence
 
-from browser_fetch_router.audit import append_audit
+from browser_fetch_router.audit import (
+    append_audit,
+    sanitize_audit_input,
+    sanitize_output_payload,
+)
 from browser_fetch_router.schema import envelope, schema_payload
 from browser_fetch_router.status import STATUS_EXIT_CODES
 from browser_fetch_router.url_safety import SafetyError
@@ -55,13 +59,14 @@ def _emit(
     from browser_fetch_router.lifecycle import InvalidSessionId
 
     interrupted = False
+    output_url = sanitize_audit_input(url) if isinstance(url, str) else url
     try:
         payload = handler()
     except SafetyError as exc:
         payload = envelope(
             command=command,
             status="unsafe_url_blocked",
-            url=url,
+            url=output_url,
             error={"code": str(exc), "message": "URL blocked by safety policy"},
         )
     except InvalidScope as exc:
@@ -74,7 +79,7 @@ def _emit(
         payload = envelope(
             command=command,
             status="usage_error",
-            url=url,
+            url=output_url,
             error={
                 "code": "invalid_approval_scope",
                 "message": str(exc),
@@ -91,7 +96,7 @@ def _emit(
         payload = envelope(
             command=command,
             status="usage_error",
-            url=url,
+            url=output_url,
             error={
                 "code": "invalid_session_id",
                 "message": str(exc),
@@ -102,7 +107,7 @@ def _emit(
         payload = envelope(
             command=command,
             status="interrupted",
-            url=url,
+            url=output_url,
             error={
                 "code": "user_interrupt",
                 "message": "Operation cancelled by SIGINT (Ctrl-C)",
@@ -117,7 +122,7 @@ def _emit(
         payload = envelope(
             command=command,
             status="interrupted",
-            url=url,
+            url=output_url,
             error={
                 "code": "system_exit",
                 "message": f"SystemExit raised by handler (code={exc.code!r})",
@@ -128,10 +133,10 @@ def _emit(
         payload = envelope(
             command=command,
             status="internal_error",
-            url=url,
+            url=output_url,
             error={
                 "code": "uncaught_exception",
-                "message": str(exc)[:200],
+                "message": "Internal handler failure",
                 "type": type(exc).__name__,
             },
         )
@@ -139,7 +144,11 @@ def _emit(
     # Single serialization site — guarded so a non-JSON-serializable
     # handler payload (e.g., evidence containing a function or Path object)
     # downgrades to `internal_error` instead of crashing the CLI.
-    serialized, payload = _serialize_or_internal_error(payload, command, url)
+    serialized, payload = _serialize_or_internal_error(
+        payload,
+        command,
+        output_url,
+    )
     print(serialized)
     if audit:
         _emit_audit(command, url=url, task=task, payload=payload)
@@ -171,15 +180,16 @@ def _serialize_or_internal_error(
     the caller can audit the actually-emitted payload, not the failed one.
     """
     try:
-        return json.dumps(payload, sort_keys=True), payload
-    except (TypeError, ValueError) as exc:
+        safe_payload = sanitize_output_payload(payload)
+        return json.dumps(safe_payload, sort_keys=True), safe_payload
+    except (TypeError, ValueError, RecursionError) as exc:
         fallback = envelope(
             command=command,
             status="internal_error",
             url=url,
             error={
                 "code": "non_serializable_payload",
-                "message": str(exc)[:200],
+                "message": "Handler returned a non-serializable payload",
                 "type": type(exc).__name__,
             },
         )
@@ -253,7 +263,12 @@ class JsonArgumentParser(argparse.ArgumentParser):
             status="usage_error",
             error={"code": "usage_error", "message": message},
         )
-        print(json.dumps(payload, sort_keys=True))
+        serialized, payload = _serialize_or_internal_error(
+            payload,
+            "unknown",
+            None,
+        )
+        print(serialized)
         _emit_audit("unknown", url=None, task=None, payload=payload)
         raise SystemExit(STATUS_EXIT_CODES["usage_error"])
 
@@ -264,7 +279,8 @@ def _usage_error(command: str, message: str) -> int:
         status="usage_error",
         error={"code": "usage_error", "message": message},
     )
-    print(json.dumps(payload, sort_keys=True))
+    serialized, payload = _serialize_or_internal_error(payload, command, None)
+    print(serialized)
     _emit_audit(command, url=None, task=None, payload=payload)
     return STATUS_EXIT_CODES["usage_error"]
 
@@ -283,6 +299,14 @@ def build_parser() -> argparse.ArgumentParser:
     read_web.add_argument("url")
     read_web.add_argument("--json", action="store_true")
     read_web.add_argument("--no-cache", action="store_true")
+    read_web.add_argument(
+        "--allow-jina-auth",
+        action="store_true",
+        help=(
+            "Allow this invocation to use Jina authentication, which may "
+            "consume free or prepaid account tokens"
+        ),
+    )
     read_web.add_argument(
         "--allow-paid",
         action="store_true",
@@ -381,6 +405,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     doctor = sub.add_parser("doctor")
     doctor.add_argument("--global-install", action="store_true")
+    doctor.add_argument("--global-shim")
     doctor.add_argument("--json", action="store_true")
 
     cleanup = sub.add_parser("cleanup")
@@ -460,7 +485,24 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "doctor":
         from browser_fetch_router.doctor import run_doctor
-        return _emit("doctor", handler=lambda: run_doctor(global_install=args.global_install))
+        if args.global_shim is not None:
+            if not args.global_install:
+                return _usage_error(
+                    "doctor",
+                    "--global-shim requires --global-install",
+                )
+            if not os.path.isabs(args.global_shim):
+                return _usage_error(
+                    "doctor",
+                    "--global-shim must be an absolute path",
+                )
+        return _emit(
+            "doctor",
+            handler=lambda: run_doctor(
+                global_install=args.global_install,
+                global_shim=args.global_shim,
+            ),
+        )
 
     if args.command == "read-web":
         from browser_fetch_router.read_web import read_web
@@ -470,6 +512,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             url=args.url,
             handler=lambda: read_web(
                 args.url,
+                allow_jina_auth=args.allow_jina_auth,
                 allow_paid=args.allow_paid,
                 no_cache=args.no_cache,
                 strict_side_effects=args.strict_side_effects,

@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Iterable
 from urllib.parse import parse_qsl, urlsplit
 
+from browser_fetch_router.audit import sanitize_audit_input
 from browser_fetch_router.url_safety import (
     ResolvedTarget,
     UnsafeUrl,
@@ -33,6 +34,15 @@ ACTION_PATH_PARTS = {
     "purge",
     "drop",
 }
+
+REDIRECT_SENSITIVE_HEADERS = frozenset({
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "x-api-key",
+    "x-browser-use-api-key",
+    "api-key",
+})
 TOKEN_QUERY_NAMES = {
     "token",
     "confirm",
@@ -95,6 +105,16 @@ def _query_has_action(url: str) -> bool:
     return any(
         name.lower() in ACTION_QUERY_VALUES or value.lower() in ACTION_QUERY_VALUES
         for name, value in pairs
+    )
+
+
+def _origin_tuple(url: str) -> tuple[str, str, int]:
+    parsed = urlsplit(url)
+    effective_port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    return (
+        parsed.scheme.lower(),
+        (parsed.hostname or "").lower(),
+        effective_port,
     )
 
 
@@ -401,8 +421,8 @@ class SafeHttpClient:
         Redirect handling:
         - 301, 302, 303 → coerce to GET and drop body (matches curl/browsers).
         - 307, 308 → preserve method and body.
-        - Any redirect → strip `Authorization` header on cross-host redirect
-          to avoid leaking credentials to a different origin.
+        - Any redirect → strip authentication, cookie, and provider API-key
+          headers on an origin change (scheme, hostname, or effective port).
         - `follow_redirects=False` raises `UnsafeUrl("unexpected_redirect")`
           on any 3xx — used by the CDP transport, where a redirect from
           the user's browser is never legitimate and would be a server
@@ -428,7 +448,6 @@ class SafeHttpClient:
         current_method = method
         current_body = body_bytes
         current_headers = dict(extra_headers or {})
-        last_host = urlsplit(current).hostname or ""
 
         for _hop in range(10):
             response = self._do_one_request(
@@ -467,15 +486,15 @@ class SafeHttpClient:
             if should_block_side_effect_redirect(new_url, side_effect_policy):
                 raise UnsafeUrl("side_effect_redirect_blocked")
 
-            # Cross-host check: strip Authorization on different-origin redirect.
-            new_host = urlsplit(new_url).hostname or ""
-            if new_host.lower() != last_host.lower():
+            # Compare each redirect to the immediately previous hop. Once
+            # stripped, sensitive headers are never reconstructed if a later
+            # redirect returns to the original origin.
+            if _origin_tuple(new_url) != _origin_tuple(current):
                 current_headers = {
                     k: v
                     for k, v in current_headers.items()
-                    if k.lower() not in {"authorization", "cookie"}
+                    if k.lower() not in REDIRECT_SENSITIVE_HEADERS
                 }
-            last_host = new_host
 
             # Method/body coercion per redirect status.
             if response.status_code in {301, 302, 303}:
@@ -492,7 +511,10 @@ class SafeHttpClient:
         raise UnsafeUrl("redirect_hop_limit")
 
     def _warn_stderr(self, code: str, url: str) -> None:
-        print(f"[bfr] warning: {code} for {url}", file=sys.stderr)
+        print(
+            f"[bfr] warning: {code} for {sanitize_audit_input(url)}",
+            file=sys.stderr,
+        )
 
     def _do_one_request(
         self,

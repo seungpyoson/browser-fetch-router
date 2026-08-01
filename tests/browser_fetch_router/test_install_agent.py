@@ -727,6 +727,66 @@ def test_docs_and_adapters_expose_cdp_setup_without_embedded_secrets():
         assert "local" in normalized_lower and "daily-use provider" in normalized_lower, path
 
 
+def test_jina_auth_contract_is_agent_neutral_across_all_runtime_surfaces():
+    from browser_fetch_router import install_agent as install_agent_module
+
+    repo = Path(__file__).resolve().parents[2]
+    adapter_paths = sorted(
+        (repo / "browser_fetch_router" / "adapters").glob("*/SKILL.md")
+    )
+    surfaces = {
+        "README": (repo / "README.md").read_text(encoding="utf-8"),
+        "plugin skill": (
+            repo / "skills" / "read-web" / "SKILL.md"
+        ).read_text(encoding="utf-8"),
+        "read-web contract": (
+            repo / "docs" / "browser-fetch-router-read-web-contract.md"
+        ).read_text(encoding="utf-8"),
+        "install-agent contract": (
+            repo / "docs" / "browser-fetch-router-install-agent-contract.md"
+        ).read_text(encoding="utf-8"),
+        "implementation plan": (
+            repo
+            / "docs"
+            / "superpowers"
+            / "plans"
+            / "2026-07-31-jina-auth-hardening.md"
+        ).read_text(encoding="utf-8"),
+        "generated adapter": install_agent_module._default_adapter_text(
+            "generic-agent"
+        ),
+        **{
+            f"adapter {path.parent.name}": path.read_text(encoding="utf-8")
+            for path in adapter_paths
+        },
+    }
+    required = (
+        "browser-fetch-router read-web <url> --json",
+        "browser-fetch-router read-web <url> --allow-jina-auth --json",
+        "default is anonymous",
+        "free or prepaid account tokens",
+        "`--allow-paid` controls only a new Parallel fallback",
+        "must not read or embed the credential",
+    )
+
+    for name, text in surfaces.items():
+        normalized = " ".join(text.split())
+        for phrase in required:
+            assert phrase in normalized, (name, phrase)
+
+    runtime_text = "\n".join(
+        text
+        for name, text in surfaces.items()
+        if name != "implementation plan"
+    ).lower()
+    for forbidden in (
+        "sends it automatically",
+        "automatically sends it",
+        "configured keys are used automatically",
+    ):
+        assert forbidden not in runtime_text
+
+
 def test_install_agent_contract_docs_include_support_matrix_and_caveats():
     doc = Path("docs/browser-fetch-router-install-agent-contract.md").read_text(
         encoding="utf-8"
@@ -751,9 +811,9 @@ def test_global_install_contract_docs_include_freshness_verifier():
     )
 
     for doc in [readme, contract, install_contract]:
-        assert "doctor --global-install --json" in doc
+        assert "doctor --global-install --global-shim" in doc
         assert "stale_global_install" in doc
-        assert "pipx reinstall" in doc
+        assert 'pipx install --force "$checkout_root"' in doc
 
 
 def test_install_agent_contract_docs_pin_skip_reason_and_adapter_path_modes():

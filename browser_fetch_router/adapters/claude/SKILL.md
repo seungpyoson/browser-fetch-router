@@ -15,11 +15,19 @@ Use the shared `browser-fetch-router` CLI for ALL public web reads, user-tab rea
 ## Commands
 
 - Public URL: `browser-fetch-router read-web <url> --json`
+- Authenticated Jina: `browser-fetch-router read-web <url> --allow-jina-auth --json`
 - User tab list: `browser-fetch-router read-user-tabs list --json` (default-deny entries are redacted)
 - User tab read: `browser-fetch-router read-user-tabs read <url-or-tab-id> --json`
 - Interactive browser task: `browser-fetch-router interactive-browser "<task>" --json`
 - Diagnostics: `browser-fetch-router doctor --json`
 - Schema: `browser-fetch-router schema --json`
+
+## Jina Authentication
+
+- The default is anonymous, even when an ambient `JINA_API_KEY` exists.
+- Authenticated Jina may consume free or prepaid account tokens.
+- `--allow-paid` controls only a new Parallel fallback.
+- This adapter must not read or embed the credential; the shared CLI owns provider policy and credential use.
 
 ## User Tab CDP Setup
 

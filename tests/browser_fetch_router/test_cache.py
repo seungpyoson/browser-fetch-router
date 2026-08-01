@@ -19,6 +19,18 @@ def test_cache_key_url_differentiation():
     )
 
 
+def test_jina_cache_namespaces_are_fresh_and_mode_separated():
+    from browser_fetch_router import read_web
+
+    url = "https://example.com/"
+    legacy = cache_key("jina-reader", url)
+    anonymous = cache_key(read_web.JINA_ANONYMOUS_CACHE_NAMESPACE, url)
+    authenticated = cache_key(read_web.JINA_AUTHENTICATED_CACHE_NAMESPACE, url)
+    parallel = cache_key(read_web.JINA_PARALLEL_CACHE_NAMESPACE, url)
+
+    assert len({legacy, anonymous, authenticated, parallel}) == 4
+
+
 # --- Task 12: cross-process cache + inflight lock ---------------------------
 
 

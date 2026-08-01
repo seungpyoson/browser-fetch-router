@@ -11,9 +11,10 @@ Prove that the real user-facing `browser-fetch-router` command resolves to the r
 - `browser-fetch-router --help` exposes all expected commands.
 - `browser-fetch-router schema --json` contains expected schema version and branch-specific defaults.
 - `browser-fetch-router doctor --json` returns `ok` outside sandbox restrictions.
-- `browser-fetch-router doctor --global-install --json` reports the resolved
-  shim path, symlink target when present, schema defaults, and global doctor
-  health.
+- The candidate verifier runs `doctor --global-install --global-shim` against
+  a previously captured absolute external shim path. It reports candidate and
+  target identities, package roots, schema defaults, the target
+  `read-web --help` capability, and global doctor health.
 - `browser-fetch-router install-agent --all --json --force` succeeds for default agents and skips explicit-only Kimi by design in a controlled temp HOME or documented global target.
 - Installed adapter files contain `browser-fetch-router` and no secrets.
 - A public `read-web` smoke runs from outside the repository.
@@ -22,7 +23,8 @@ Prove that the real user-facing `browser-fetch-router` command resolves to the r
 
 If schema defaults, command behavior, adapter text, or package location do not
 match the reviewed branch, verification must fail with
-`stale_global_install` and a `pipx reinstall --force .` reinstall instruction.
+`stale_global_install` and a `pipx install --force "$checkout_root"` reinstall
+instruction using a captured absolute reviewed-checkout path.
 
 ## Acceptance Commands
 
@@ -31,7 +33,10 @@ command -v browser-fetch-router
 browser-fetch-router --help
 browser-fetch-router schema --json
 browser-fetch-router doctor --json
-browser-fetch-router doctor --global-install --json
+checkout_root="/absolute/path/to/reviewed-browser-fetch-router"
+cd "$checkout_root"
+external_bfr_shim="$(command -v browser-fetch-router)"
+python3 -m browser_fetch_router doctor --global-install --global-shim "$external_bfr_shim" --json
 browser-fetch-router read-web https://example.com --json --no-cache
 ```
 

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import errno
 import fcntl
 import json
 import os
 import tempfile
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -75,15 +77,42 @@ class SentinelLock:
     any other shared-state writer that needs cross-process serialization.
     """
 
-    def __init__(self, path: Path) -> None:
+    def __init__(
+        self,
+        path: Path,
+        *,
+        timeout_seconds: float | None = None,
+        deadline_monotonic: float | None = None,
+    ) -> None:
         self.path = path
+        self.timeout_seconds = timeout_seconds
+        self.deadline_monotonic = deadline_monotonic
         self._fd: int | None = None
 
     def __enter__(self) -> "SentinelLock":
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
         try:
-            fcntl.flock(self._fd, fcntl.LOCK_EX)
+            if self.deadline_monotonic is not None:
+                deadline = self.deadline_monotonic
+            elif self.timeout_seconds is not None:
+                deadline = time.monotonic() + max(0.0, self.timeout_seconds)
+            else:
+                deadline = None
+            if deadline is None:
+                fcntl.flock(self._fd, fcntl.LOCK_EX)
+            else:
+                while True:
+                    try:
+                        fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except OSError as exc:
+                        if exc.errno not in {errno.EACCES, errno.EAGAIN}:
+                            raise
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError("sentinel_lock_timeout") from None
+                        time.sleep(min(0.01, remaining))
         except BaseException:
             os.close(self._fd)
             self._fd = None

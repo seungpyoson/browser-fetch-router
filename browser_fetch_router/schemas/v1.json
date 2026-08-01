@@ -28,6 +28,7 @@
         "url": { "type": "string", "format": "uri" },
         "--json": { "type": "boolean" },
         "--no-cache": { "type": "boolean" },
+        "--allow-jina-auth": { "type": "boolean", "default": false, "description": "Allow this invocation to use Jina authentication, which may consume free or prepaid account tokens" },
         "--allow-paid": { "type": "boolean", "description": "Allow paid Parallel fallback when the free/public route is insufficient" },
         "--strict-side-effects": { "type": "boolean" },
         "--allow-side-effects": { "type": "boolean" },
@@ -70,7 +71,8 @@
       "type": "object",
       "properties": {
         "--json": { "type": "boolean" },
-        "--global-install": { "type": "boolean", "description": "Verify the real browser-fetch-router shim, schema defaults, and doctor health against this package's expected contract" }
+        "--global-install": { "type": "boolean", "description": "Verify the real browser-fetch-router shim, schema defaults, and doctor health against this package's expected contract" },
+        "--global-shim": { "type": "string", "description": "Absolute path to the external browser-fetch-router shim being verified" }
       }
     },
     "cleanup": {

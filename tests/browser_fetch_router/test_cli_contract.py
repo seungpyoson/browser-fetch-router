@@ -9,6 +9,7 @@ import pytest
 from browser_fetch_router.cli import normalize_argv
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
+_SYNTHETIC_JINA_KEY = "jina_" + "A" * 24
 
 
 def subprocess_env():
@@ -28,20 +29,42 @@ def run_cli(*args, env=None):
     )
 
 
-def write_fake_global_bfr(tmp_path, schema_payload, *, doctor_status="ok"):
+def write_fake_global_bfr(
+    tmp_path,
+    schema_payload,
+    *,
+    doctor_status="ok",
+    package_root=None,
+    read_web_help=None,
+):
     bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
+    bin_dir.mkdir(parents=True)
     exe = bin_dir / "browser-fetch-router"
+    read_web = schema_payload["output_schema"]["commandFlags"].get(
+        "read-web",
+        {},
+    )
+    properties = read_web.get("properties", {})
+    if read_web_help is None:
+        read_web_help = "browser-fetch-router read-web URL"
+        if "--allow-jina-auth" in properties:
+            read_web_help += " --allow-jina-auth"
+    package_root = package_root or str(tmp_path / "site-packages")
     script = f"""#!/usr/bin/env python3
 import json
 import sys
 
 schema_payload = {json.dumps(schema_payload)!r}
 doctor_status = {doctor_status!r}
+package_root = {str(package_root)!r}
+read_web_help = {read_web_help!r}
 
 args = sys.argv[1:]
 if args == ["--help"]:
     print("browser-fetch-router read-web read-user-tabs interactive-browser doctor cleanup schema install-agent")
+    raise SystemExit(0)
+if args == ["read-web", "--help"]:
+    print(read_web_help)
     raise SystemExit(0)
 if args == ["schema", "--json"]:
     print(schema_payload)
@@ -58,7 +81,10 @@ if args == ["doctor", "--json"]:
         "content_markdown": None,
         "artifacts": [],
         "quality": None,
-        "evidence": {{"paths": {{}}}},
+        "evidence": {{
+            "paths": {{}},
+            "installation": {{"package_root": package_root}},
+        }},
         "approval": {{"required": False, "scope": None}},
         "next_path": None,
         "error": None if doctor_status == "ok" else {{"code": "fake_doctor_failed"}},
@@ -103,9 +129,21 @@ def test_read_web_help_and_schema_document_public_and_paid_paths():
     assert "public web" in result.stdout
     assert "Parallel" in result.stdout
     assert "--allow-paid" in result.stdout
+    assert "--allow-jina-auth" in result.stdout
     read_web_schema = schema_payload()["output_schema"]["commandFlags"]["read-web"]
     assert "public web" in read_web_schema["description"]
     assert "Parallel" in read_web_schema["properties"]["--allow-paid"]["description"]
+    assert (
+        read_web_schema["properties"]["--allow-jina-auth"]["default"] is False
+    )
+    assert (
+        "free or prepaid"
+        in read_web_schema["properties"]["--allow-jina-auth"]["description"]
+    )
+    assert (
+        "Parallel"
+        in read_web_schema["properties"]["--allow-paid"]["description"]
+    )
 
 
 def test_read_user_tabs_help_and_schema_include_cdp_setup_guidance():
@@ -180,6 +218,36 @@ def test_invalid_flag_is_structured_usage_error():
     assert payload["error"]["code"] == "usage_error"
 
 
+def test_argparse_usage_error_redacts_secret_shaped_argument():
+    result = run_cli(
+        "read-web",
+        "https://example.com/",
+        "--invalid-flag",
+        _SYNTHETIC_JINA_KEY,
+    )
+
+    assert result.returncode == 64
+    payload = json.loads(result.stdout)
+    assert payload["status"] == "usage_error"
+    assert _SYNTHETIC_JINA_KEY not in result.stdout
+    assert "[redacted]" in payload["error"]["message"]
+
+
+def test_internal_usage_error_redacts_secret_shaped_message(capsys):
+    from browser_fetch_router import cli
+
+    exit_code = cli._usage_error(
+        "read-web",
+        f"invalid value {_SYNTHETIC_JINA_KEY}",
+    )
+    captured = capsys.readouterr()
+
+    assert exit_code == 64
+    payload = json.loads(captured.out)
+    assert _SYNTHETIC_JINA_KEY not in captured.out
+    assert "[redacted]" in payload["error"]["message"]
+
+
 def test_alias_invocation_prepends_subcommand():
     assert normalize_argv(
         None,
@@ -215,7 +283,7 @@ def test_doctor_uses_temp_home_and_reports_paths(tmp_path, monkeypatch):
     assert str(tmp_path) in paths["cache"]
 
 
-def test_doctor_global_install_verification_reports_current_shim(tmp_path):
+def test_doctor_global_install_verification_reports_explicit_current_shim(tmp_path):
     from browser_fetch_router.schema import schema_payload
 
     fake_exe = write_fake_global_bfr(tmp_path, schema_payload())
@@ -223,50 +291,186 @@ def test_doctor_global_install_verification_reports_current_shim(tmp_path):
     env["HOME"] = str(tmp_path / "home")
     env["PATH"] = str(fake_exe.parent) + os.pathsep + env.get("PATH", "")
 
-    result = run_cli("doctor", "--global-install", "--json", env=env)
+    result = run_cli(
+        "doctor",
+        "--global-install",
+        "--global-shim",
+        str(fake_exe),
+        "--json",
+        env=env,
+    )
 
     assert result.returncode == 0
     payload = json.loads(result.stdout)
     assert payload["status"] == "ok"
     global_install = payload["evidence"]["global_install"]
     assert global_install["shim_path"] == str(fake_exe)
+    assert global_install["candidate"]["package_root"] == str(_REPO_ROOT)
+    assert global_install["target"]["executable"] == str(fake_exe)
+    assert global_install["target"]["resolved_executable"] == str(
+        fake_exe.resolve()
+    )
+    assert global_install["target"]["package_root"] == str(
+        tmp_path / "site-packages"
+    )
     assert global_install["schema_version"] == "browser-fetch-router.v1"
     assert global_install["schema_defaults"][
         "interactive-browser.--max-cost-usd"
     ] == pytest.approx(0.25)
     assert global_install["schema_defaults"]["interactive-browser.--max-steps"] == 10
     assert (
+        global_install["schema_defaults"]["read-web.--allow-jina-auth"]
+        is False
+    )
+    assert (
         "interactive-browser.provider.local.status"
         not in global_install["schema_defaults"]
     )
     assert global_install["doctor_status"] == "ok"
+    assert global_install["read_web_help_has_allow_jina_auth"] is True
 
 
-def test_doctor_global_install_verification_detects_stale_schema_defaults(tmp_path):
+def test_doctor_global_install_verification_detects_old_auth_contract_when_candidate_is_first_on_path(
+    tmp_path,
+):
     from browser_fetch_router.schema import schema_payload
 
     stale_schema = schema_payload()
-    stale_schema["output_schema"]["commandFlags"]["interactive-browser"]["properties"][
-        "--max-cost-usd"
-    ]["default"] = 0.05
-    fake_exe = write_fake_global_bfr(tmp_path, stale_schema)
+    del stale_schema["output_schema"]["commandFlags"]["read-web"]["properties"][
+        "--allow-jina-auth"
+    ]
+    fake_exe = write_fake_global_bfr(tmp_path / "external", stale_schema)
+    candidate_exe = write_fake_global_bfr(
+        tmp_path / "candidate",
+        schema_payload(),
+    )
     env = subprocess_env()
     env["HOME"] = str(tmp_path / "home")
-    env["PATH"] = str(fake_exe.parent) + os.pathsep + env.get("PATH", "")
+    env["PATH"] = str(candidate_exe.parent) + os.pathsep + env.get("PATH", "")
 
-    result = run_cli("doctor", "--global-install", "--json", env=env)
+    result = run_cli(
+        "doctor",
+        "--global-install",
+        "--global-shim",
+        str(fake_exe),
+        "--json",
+        env=env,
+    )
 
     assert result.returncode == 3
     payload = json.loads(result.stdout)
     assert payload["status"] == "tool_setup_failed"
     assert payload["error"]["code"] == "stale_global_install"
-    assert "pipx reinstall" in payload["error"]["reinstall_instruction"]
+    assert str(_REPO_ROOT.resolve()) in payload["error"]["reinstall_instruction"]
     global_install = payload["evidence"]["global_install"]
-    assert global_install["schema_mismatches"] == [{
+    assert global_install["target"]["executable"] == str(fake_exe)
+    assert {
+        "path": "read-web.--allow-jina-auth",
+        "expected": False,
+        "actual": None,
+    } in global_install["schema_mismatches"]
+    assert {
+        "path": "read-web.--help.--allow-jina-auth",
+        "expected": True,
+        "actual": False,
+    } in global_install["command_mismatches"]
+
+
+def test_doctor_stale_install_remediation_uses_reviewed_absolute_checkout(
+    tmp_path,
+    monkeypatch,
+):
+    from browser_fetch_router.doctor import run_doctor
+    from browser_fetch_router.schema import schema_payload
+
+    stale_schema = schema_payload()
+    del stale_schema["output_schema"]["commandFlags"]["read-web"]["properties"][
+        "--allow-jina-auth"
+    ]
+    fake_exe = write_fake_global_bfr(tmp_path / "external", stale_schema)
+    unrelated_cwd = tmp_path / "unrelated-project"
+    unrelated_cwd.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(unrelated_cwd)
+
+    result = run_doctor(
+        global_install=True,
+        global_shim=str(fake_exe),
+    )
+
+    assert result["status"] == "tool_setup_failed"
+    instruction = result["error"]["reinstall_instruction"]
+    assert str(_REPO_ROOT.resolve()) in instruction
+    assert "`pipx install --force .`" not in instruction
+
+
+def test_doctor_global_install_still_detects_stale_schema_defaults(tmp_path):
+    from browser_fetch_router.schema import schema_payload
+
+    stale_schema = schema_payload()
+    stale_schema["output_schema"]["commandFlags"]["interactive-browser"][
+        "properties"
+    ]["--max-cost-usd"]["default"] = 0.05
+    fake_exe = write_fake_global_bfr(tmp_path, stale_schema)
+    env = subprocess_env()
+    env["HOME"] = str(tmp_path / "home")
+
+    result = run_cli(
+        "doctor",
+        "--global-install",
+        "--global-shim",
+        str(fake_exe),
+        "--json",
+        env=env,
+    )
+
+    assert result.returncode == 3
+    payload = json.loads(result.stdout)
+    assert payload["error"]["code"] == "stale_global_install"
+    assert {
         "path": "interactive-browser.--max-cost-usd",
         "expected": 0.25,
         "actual": 0.05,
-    }]
+    } in payload["evidence"]["global_install"]["schema_mismatches"]
+
+
+def test_doctor_global_shim_must_be_absolute(tmp_path):
+    env = subprocess_env()
+    env["HOME"] = str(tmp_path / "home")
+
+    result = run_cli(
+        "doctor",
+        "--global-install",
+        "--global-shim",
+        "relative/browser-fetch-router",
+        "--json",
+        env=env,
+    )
+
+    assert result.returncode == 64
+    payload = json.loads(result.stdout)
+    assert payload["status"] == "usage_error"
+    assert payload["command"] == "doctor"
+
+
+def test_doctor_rejects_explicit_self_verification(tmp_path):
+    env = subprocess_env()
+    env["HOME"] = str(tmp_path / "home")
+    candidate_module = _REPO_ROOT / "browser_fetch_router" / "__main__.py"
+
+    result = run_cli(
+        "doctor",
+        "--global-install",
+        "--global-shim",
+        str(candidate_module),
+        "--json",
+        env=env,
+    )
+
+    assert result.returncode == 3
+    payload = json.loads(result.stdout)
+    assert payload["status"] == "tool_setup_failed"
+    assert payload["error"]["code"] == "global_install_self_verification"
 
 
 def test_doctor_global_install_verification_reports_missing_shim_as_command_mismatch(tmp_path):
@@ -333,7 +537,7 @@ def test_dispatcher_returns_internal_error_envelope_for_uncaught_exception(tmp_p
     assert payload["url"] == "https://example.com/"
     assert payload["error"]["code"] == "uncaught_exception"
     assert payload["error"]["type"] == "RuntimeError"
-    assert "simulated bug" in payload["error"]["message"]
+    assert payload["error"]["message"] == "Internal handler failure"
 
 
 def test_dispatcher_converts_keyboardinterrupt_to_interrupted_envelope(tmp_path, monkeypatch, capsys):

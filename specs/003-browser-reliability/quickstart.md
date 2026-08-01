@@ -101,32 +101,40 @@ Expected: Browserbase is live with an end-to-end run; local is absent from daily
 
 ## 6. Global Install Freshness
 
-Run outside the repository, for example from an external temporary directory:
+Capture the currently external shim before activating or prepending the
+candidate environment. Then run the reviewed checkout's verifier against that
+absolute target (replace the checkout path explicitly):
 
 ```bash
-command -v browser-fetch-router
-browser-fetch-router --help
-browser-fetch-router schema --json
-browser-fetch-router doctor --json
-browser-fetch-router doctor --global-install --json
-browser-fetch-router read-web https://example.com --json --no-cache
+external_bfr_shim="$(command -v browser-fetch-router)"
+checkout_root="/absolute/path/to/browser-fetch-router"
+cd "$checkout_root"
+python3 -m browser_fetch_router doctor \
+  --global-install \
+  --global-shim "$external_bfr_shim" \
+  --json
 ```
 
-Expected: the global shim resolves to the reviewed package, schema defaults
-match the branch, doctor is `ok`, `doctor --global-install --json` reports the
-shim path and current schema defaults, and the public smoke succeeds. If the
-global command is stale, the verifier returns `stale_global_install` with a
-`pipx reinstall --force .` reinstall instruction.
+Expected: candidate and target identities are distinct, schema defaults and
+`read-web --help` capabilities match, and status is `ok`. A self-target fails
+rather than approving itself. If the external command is stale, install the
+reviewed absolute checkout and rerun the explicit-shim comparison:
+
+```bash
+pipx install --force "$checkout_root"
+"$external_bfr_shim" read-web --help
+"$external_bfr_shim" read-web https://example.com --json --no-cache
+```
 
 ## Latest Local Verification Evidence
 
-- `python3 -m pytest tests/browser_fetch_router -q` -> `757 passed`
+- `python3 -m pytest tests/browser_fetch_router -q -p no:cacheprovider` -> `909 passed`
 - `git diff --check` -> clean
 - Tracked-file contributor-path sweep -> no matches
-- Outside-repo temporary virtualenv install -> `pip install .`, `browser-fetch-router --help`, `browser-fetch-router schema --json`, and `doctor --global-install --json` passed
-- Branch `doctor --global-install --json` verifier first detected the stale
+- Outside-repo temporary virtualenv install -> `pip install .`, `browser-fetch-router --help`, `browser-fetch-router schema --json`, and candidate-vs-explicit-shim verification passed
+- Candidate `doctor --global-install --global-shim <captured-absolute-path> --json` verifier first detected the stale
   global shim (`interactive-browser.--max-cost-usd` default `0.05`, missing
-  provider capability statuses). After `pipx install --force .`, the same
+  provider capability statuses). After `pipx install --force <absolute-checkout>`, the same
   verifier passed from a temporary HOME with `status: ok`, cost default `0.25`,
   and cloud provider status `live`.
 - Global controlled-HOME adapter smoke passed: `install-agent --all --force
