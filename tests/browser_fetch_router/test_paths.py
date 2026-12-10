@@ -194,3 +194,34 @@ def test_append_durable_line_lock_timeout_writes_nothing(tmp_path, fail_if_block
 
     append_durable_line(path, b"second\n", lock_timeout_seconds=0.05)
     assert path.read_bytes() == b"first\nsecond\n"
+
+
+@pytest.mark.parametrize("shape", ["fifo", "fifo_with_reader", "symlink"])
+def test_append_durable_line_refuses_non_regular_files(tmp_path, fail_if_blocked, shape):
+    """Invariant I: the open never blocks on, or writes through, anything
+    but a regular file. A FIFO with no reader used to block the open
+    forever, before any lock timeout applied."""
+    path = tmp_path / "log.jsonl"
+    target = tmp_path / "elsewhere.jsonl"
+    reader = None
+    if shape == "symlink":
+        target.write_bytes(b"first\n")
+        path.symlink_to(target)
+    else:
+        os.mkfifo(path, 0o600)
+        if shape == "fifo_with_reader":
+            reader = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        started = time.monotonic()
+        with fail_if_blocked(2), pytest.raises(OSError):
+            append_durable_line(path, b"second\n", lock_timeout_seconds=0.05)
+        assert time.monotonic() - started < 1.0
+        if reader is not None:
+            # Nothing reached the pipe; with no writer left, it reads EOF.
+            assert os.read(reader, 64) == b""
+    finally:
+        if reader is not None:
+            os.close(reader)
+    if shape == "symlink":
+        assert target.read_bytes() == b"first\n"
+        assert path.is_symlink()

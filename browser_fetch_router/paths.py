@@ -4,6 +4,7 @@ import errno
 import fcntl
 import json
 import os
+import stat
 import tempfile
 import time
 from datetime import UTC, datetime
@@ -272,6 +273,10 @@ def append_durable_line(
          operator-managed permissions intentionally widened (e.g.,
          a logging-group setup).
 
+      I. Regular file only — the open never blocks and never follows a
+         symlink at `path`; a FIFO, device, socket, directory or symlink
+         there raises `OSError` at once and nothing is written.
+
     The line bytes MUST end with `\\n`. Caller's responsibility to
     encode and terminate; the helper does not append separators.
 
@@ -294,9 +299,24 @@ def append_durable_line(
         else time.monotonic() + max(0.0, lock_timeout_seconds)
     )
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, mode)
+    # Invariant I. A blocking open of a FIFO for writing waits for a reader,
+    # possibly forever, before the bounded flock wait even starts, while
+    # the caller may hold a lock other processes wait on. O_NONBLOCK makes
+    # that open fail at once (ENXIO when nothing reads); O_NOFOLLOW refuses
+    # a symlink in place of the log. The fstat check then refuses anything
+    # else that is not a regular file (a FIFO with a reader, a device).
+    fd = os.open(
+        path,
+        os.O_CREAT | os.O_APPEND | os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW,
+        mode,
+    )
     locked = False
     try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "append target is not a regular file")
+        # Back to blocking mode, so writes and fsync behave as they did
+        # with a plain open.
+        os.set_blocking(fd, True)
         _flock_exclusive(fd, deadline, timeout_code="append_lock_timeout")
         locked = True
         write_all(fd, line)

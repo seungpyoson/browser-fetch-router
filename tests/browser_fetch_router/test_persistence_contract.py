@@ -204,7 +204,7 @@ OBJECT_STORES = [
     },
 ]
 
-# Append-log registry. Each entry MUST satisfy invariants A, C, D, E.
+# Append-log registry. Each entry MUST satisfy invariants A, C, D, E, I.
 # Wrong-shape resilience (B) is n/a (line-by-line consumption).
 # Bounded growth (H) is operator-managed via external rotation.
 APPEND_LOGS = [
@@ -457,6 +457,46 @@ def test_invariant_f_backup_on_corruption(store, isolated_home):
         f"{store['name']!r} left the original corrupt file in place; "
         "expected it to be renamed aside"
     )
+
+
+# ============================================================
+# Invariant I — regular file only (append logs)
+# ============================================================
+#
+# An append log is opened without blocking and without following a
+# symlink, and written only if it is a regular file. A FIFO with no
+# reader used to block the open forever; the cost mirror is written
+# while the cost.db write lock is held, so that stalled every other
+# cost-store writer.
+
+
+@pytest.mark.parametrize("shape", ["fifo", "symlink"])
+@pytest.mark.parametrize("store", APPEND_LOGS, ids=lambda s: s["name"])
+def test_invariant_i_append_log_refuses_non_regular_file(
+    store,
+    shape,
+    isolated_home,
+    fail_if_blocked,
+):
+    path = store["path"]()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    target = isolated_home / "elsewhere.jsonl"
+    if shape == "fifo":
+        os.mkfifo(path, 0o600)
+    else:
+        target.write_bytes(b"")
+        path.symlink_to(target)
+
+    started = time.monotonic()
+    with fail_if_blocked(2), pytest.raises(OSError):
+        store["writer"]()
+
+    assert time.monotonic() - started < 1.0
+    if shape == "symlink":
+        assert target.read_bytes() == b"", (
+            f"{store['name']!r} wrote through a symlink — see "
+            "persistence-contract invariant I."
+        )
 
 
 # ============================================================

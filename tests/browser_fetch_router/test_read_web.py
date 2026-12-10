@@ -2109,6 +2109,7 @@ def test_parallel_missing_key_spends_no_token_and_writes_no_row(
         ("ledger", "ledger_unavailable"),
         ("ledger_locked", "ledger_busy"),
         ("mirror", "mirror_io_error"),
+        ("mirror_fifo", "mirror_io_error"),
         ("mirror_locked", "mirror_lock_timeout"),
     ],
 )
@@ -2162,6 +2163,10 @@ def test_parallel_cost_controls_unavailable_blocks_call(
         # A directory where the audit mirror belongs makes the durable
         # append fail with a real OSError after the row is inserted.
         (state_dir() / "cost.jsonl").mkdir()
+    elif broken == "mirror_fifo":
+        # A FIFO with no reader: a blocking open for writing would wait
+        # forever while the cost.db write lock is held.
+        os.mkfifo(state_dir() / "cost.jsonl", 0o600)
     else:
         # Another writer holds the cost.jsonl flock past the bounded wait.
         mirror = state_dir() / "cost.jsonl"

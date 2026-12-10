@@ -531,7 +531,8 @@ class CostLedger:
                 # not make. A COMMIT failure after the line is written leaves
                 # a mirror entry with no row, which overstates spend rather
                 # than hiding it. The cost.db write lock is held here, so the
-                # mirror flock wait is bounded (see `_mirror`).
+                # mirror flock wait is bounded and its open never blocks
+                # (see `_mirror`).
                 self._mirror(
                     {
                         "event": "reserve",
@@ -639,9 +640,11 @@ class CostLedger:
         # it holds the cost.db write lock, so it passes
         # MIRROR_LOCK_TIMEOUT_SECONDS: a stuck cost.jsonl writer then fails
         # that reservation (TimeoutError, rolled back) instead of holding
-        # every other cost.db writer behind it. `release`, `settle` and
-        # `disable_session` mirror after COMMIT, hold no cost.db lock, and
-        # may wait as long as it takes.
+        # every other cost.db writer behind it. The open itself never
+        # blocks: `append_durable_line` refuses a FIFO or any other
+        # non-regular file at once (OSError, rolled back). `release`,
+        # `settle` and `disable_session` mirror after COMMIT, hold no
+        # cost.db lock, and may wait for the flock as long as it takes.
         line = (json.dumps(event, sort_keys=True) + "\n").encode("utf-8")
         append_durable_line(
             self.mirror_path,

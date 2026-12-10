@@ -1033,6 +1033,7 @@ def test_cloud_failed_provider_result_still_enforces_reported_overrun(tmp_path, 
         ("mirror_locked", "mirror_lock_timeout"),
         ("ledger_locked", "ledger_busy"),
         ("mirror", "mirror_io_error"),
+        ("mirror_fifo", "mirror_io_error"),
         ("ledger", "ledger_unavailable"),
     ],
 )
@@ -1103,6 +1104,11 @@ def test_hosted_cost_controls_unavailable_blocks_dispatch(
         # A directory where the audit mirror belongs makes the durable
         # append fail with a real OSError after the row is inserted.
         mirror.mkdir(parents=True)
+    elif broken == "mirror_fifo":
+        # A FIFO with no reader: a blocking open for writing would wait
+        # forever while the cost.db write lock is held.
+        mirror.parent.mkdir(parents=True, exist_ok=True)
+        os.mkfifo(mirror, 0o600)
     else:
         def unavailable(*_args, **_kwargs):
             raise cost.CostStoreUnavailable()
