@@ -38,7 +38,12 @@ exit code 64) before the cost ledger is touched.
 The CLI applies `--max-cost-usd` as the per-call and per-session cap. Daily
 hosted-browser spend is capped separately by
 `BFR_HOSTED_BROWSER_DAILY_COST_CAP_USD`, defaulting to `5.0`, so one successful
-hosted call does not block later fresh sessions for the rest of the day. Browser
+hosted call does not block later fresh sessions for the rest of the day. Both
+caps are kept in the cost store under the state directory
+(`$HOME/.local/state/browser-fetch-router/cost.db`), not per machine:
+processes with a different `HOME` each get their own. A session locked out of
+hosted browsers can still make read-web's Parallel calls, which have their own
+budget. Browser
 Use Cloud does not expose a create-session `maxSteps` field; the CLI enforces
 `--max-steps` by polling provider `stepCount` and stopping a nonterminal session
 when the cap is reached.

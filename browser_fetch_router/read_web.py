@@ -38,13 +38,16 @@ JINA_AUTHENTICATED_CACHE_NAMESPACE = "jina-reader:authenticated:v2"
 JINA_PARALLEL_CACHE_NAMESPACE = "jina-reader:parallel-fallback:v2"
 
 # Parallel Extract is listed at $1 per 1,000 URLs (docs.parallel.ai
-# pricing, as reported by a web search on 2026-12-10). Each fallback call
-# sends one URL, so the ledger records each call at this price.
+# pricing, as reported by a web search on 2026-12-10; not verified against
+# Parallel's billing). Each fallback call sends one URL, so the ledger
+# records each call at this price, and the caps below are in effect 50
+# calls per session and 500 per UTC day, per state directory.
 PARALLEL_EXTRACT_COST_USD = 0.001
 PARALLEL_SESSION_COST_CAP_USD = 0.05
 PARALLEL_DAILY_COST_CAP_USD = 0.50
 # Parallel has its own budget: hosted-browser spend does not count toward
-# it, and Parallel never locks a session out of hosted browsers.
+# it, Parallel never locks a session out of hosted browsers, and a session
+# that hosted browsers locked out can still make Parallel calls.
 PARALLEL_COST_POOL = frozenset({"parallel"})
 
 # Module-level fetch functions so tests can monkeypatch them.

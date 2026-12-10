@@ -117,19 +117,30 @@ The cost policy is enforced in the shared CLI before any paid request:
 - `PARALLEL_API_KEY` is checked next. A missing or malformed key returns
   `quota_or_key_missing / parallel_key_missing` without touching the rate
   limit or the ledger.
-- A rate limit shared by every process on the machine (the `parallel` token
-  bucket in the cost store). The bucket holds 10 tokens and refills
-  continuously at one token every 6 seconds, so a full bucket allows a burst
-  of 10 calls and then one call every 6 seconds: up to about 20 calls in the
-  first minute, then about 10 per minute. An empty bucket returns
-  `rate_limited / parallel_local_rate_limited` with `retry_after_seconds`.
-- Each call is recorded in the cost ledger at $0.001 (one URL at Parallel's
-  listed $1 per 1,000 URLs) against the caller's session id. Caps: $0.05 per
-  session (about 50 calls) and $0.50 per UTC day across sessions. A refused
-  reservation returns `cost_cap_exceeded / parallel_cost_cap_exceeded`.
+- A rate limit shared by every process that uses the same state directory,
+  `$HOME/.local/state/browser-fetch-router` (the `parallel` token bucket in
+  the cost store there). It is not machine-wide: processes with a different
+  `HOME` each get their own bucket, and their own caps below. The bucket
+  holds 10 tokens and refills continuously at one token every 6 seconds, so
+  a full bucket allows a burst of 10 calls and then one call every 6
+  seconds: up to about 20 calls in the first minute, then about 10 per
+  minute. An empty bucket returns `rate_limited / parallel_local_rate_limited`
+  with `retry_after_seconds`.
+- Each call is recorded in the cost ledger at $0.001 against the caller's
+  session id: one URL at Parallel's listed $1 per 1,000 URLs, a price
+  reported by a web search on 2026-12-10 and not verified against Parallel's
+  billing. Caps: $0.05 per session and $0.50 per UTC day across all sessions
+  in the same state directory. At the recorded price these are in effect
+  call-count caps, exactly 50 calls per session and 500 calls per day,
+  whatever Parallel actually bills. A refused reservation returns
+  `cost_cap_exceeded / parallel_cost_cap_exceeded`.
 - Parallel's ledger rows form their own budget: hosted-browser spend does not
   count toward them, and reaching the Parallel cap does not lock the session
   out of hosted browsers.
+- Parallel does not honour hosted-browser lockouts. A session that hosted
+  browsers have locked out of paid calls (after a hosted session-cap breach,
+  a provider overrun or a failed cost record) can still make Parallel calls,
+  up to Parallel's own caps.
 - The rate token and the ledger row are taken in one transaction, caps first.
   An attempt refused by either control spends no token and writes no row.
 - A dispatched call keeps its ledger row even when it fails, because whether a

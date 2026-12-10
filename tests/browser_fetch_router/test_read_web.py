@@ -2325,3 +2325,39 @@ def test_cli_parallel_fallback_charges_the_callers_session_id(
     assert payload["provider"] == "parallel"
     assert len(calls) == 1
     assert _cost_rows() == [("bfr-cli-caller", "parallel", 0.001)]
+
+
+@pytest.mark.parametrize(
+    "doc",
+    ["README.md", "docs/browser-fetch-router-read-web-contract.md"],
+)
+def test_parallel_docs_state_the_real_scope_of_its_controls(doc):
+    """The bucket and caps live in one state directory, not one machine; the
+    price behind the caps is unverified, so they are call counts; Parallel
+    ignores hosted-browser lockouts."""
+    from pathlib import Path
+
+    from browser_fetch_router.read_web import (
+        PARALLEL_DAILY_COST_CAP_USD,
+        PARALLEL_EXTRACT_COST_USD,
+        PARALLEL_SESSION_COST_CAP_USD,
+    )
+
+    repo = Path(__file__).resolve().parents[2]
+    text = " ".join((repo / doc).read_text(encoding="utf-8").split())
+    session_calls = round(PARALLEL_SESSION_COST_CAP_USD / PARALLEL_EXTRACT_COST_USD)
+    daily_calls = round(PARALLEL_DAILY_COST_CAP_USD / PARALLEL_EXTRACT_COST_USD)
+
+    for phrase in (
+        "`$HOME/.local/state/browser-fetch-router`",
+        "not machine-wide" if doc.startswith("docs/") else "not per machine",
+        "not verified against Parallel's billing",
+        f"{session_calls} calls per session",
+        f"{daily_calls} calls per day",
+        "burst of 10",
+        "one call every 6 seconds",
+        "Parallel does not honour hosted-browser lockouts",
+    ):
+        assert phrase in text, phrase
+    for overstatement in ("every process on the machine", "rate limited per machine"):
+        assert overstatement not in text, overstatement

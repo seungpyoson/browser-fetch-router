@@ -54,9 +54,15 @@ authentication. An adapter must not read or embed the credential. Credential
 retrieval, validation, request construction, caching, and rate limiting stay in
 the shared CLI.
 
-Even with `--allow-paid`, Parallel calls are rate limited per machine: a burst
-of up to 10, then one more every 6 seconds. Each call is recorded in the cost
-ledger, capped at $0.05 per session and $0.50 per day. See
+Even with `--allow-paid`, Parallel calls are rate limited: a burst of 10, then
+one call every 6 seconds. Each call is recorded in the cost ledger at $0.001,
+a price reported by a web search and not verified against Parallel's billing,
+against caps of $0.05 per session and $0.50 per UTC day; in effect the caps are
+50 calls per session and 500 calls per day. The rate limit and the caps are
+kept per state directory (`$HOME/.local/state/browser-fetch-router`), not per
+machine: processes with a different `HOME` each get their own. Parallel does
+not honour hosted-browser lockouts: a session that hosted browsers have locked
+out of paid calls can still make Parallel calls. See
 [the read-web contract](docs/browser-fetch-router-read-web-contract.md#paid-fallback).
 
 `browser-fetch-router doctor --json` reports only the local state
