@@ -1025,3 +1025,87 @@ def test_cloud_failed_provider_result_still_enforces_reported_overrun(tmp_path, 
     assert result["evidence"]["reported_total_cost_usd"] == "0.31"
     ledger = CostLedger(tmp_path / ".local" / "state" / "browser-fetch-router" / "cost.db")
     assert ledger.is_paid_disabled("bfr-cloud-failed-overrun")
+
+
+@pytest.mark.parametrize("broken", ["mirror_locked", "mirror", "ledger"])
+@pytest.mark.parametrize("provider", ["browserbase", "cloud"])
+def test_hosted_cost_controls_unavailable_blocks_dispatch(
+    tmp_path,
+    monkeypatch,
+    fail_if_blocked,
+    provider,
+    broken,
+):
+    import fcntl
+    import os
+    import sqlite3
+    from contextlib import closing
+
+    from browser_fetch_router import cost, interactive
+    from browser_fetch_router.paths import state_dir
+    from browser_fetch_router.providers import browser_use_cloud
+
+    calls = []
+
+    def fake_run_task(**kwargs):
+        calls.append(kwargs)
+        return {"status": "ok", "provider": provider, "evidence": {}}
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("BFR_SESSION_ID", "bfr-hosted-broken")
+    monkeypatch.setenv("BROWSERBASE_API_KEY", "bb_secret")
+    monkeypatch.setenv("BROWSER_USE_API_KEY", "bu_secret")
+    monkeypatch.setitem(
+        sys.modules,
+        "browser_fetch_router.providers.browserbase_stagehand",
+        types.SimpleNamespace(run_task=fake_run_task),
+    )
+    monkeypatch.setattr(browser_use_cloud, "run_task", fake_run_task)
+
+    mirror = state_dir() / "cost.jsonl"
+    holder = None
+    if broken == "mirror_locked":
+        # Another writer holds the cost.jsonl flock past the bounded wait.
+        # flock conflicts between separate open file descriptions, so a
+        # second fd in this process stands in for it.
+        mirror.parent.mkdir(parents=True, exist_ok=True)
+        mirror.write_bytes(b"")
+        monkeypatch.setattr(cost, "MIRROR_LOCK_TIMEOUT_SECONDS", 0.05)
+        holder = os.open(mirror, os.O_RDWR)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+    elif broken == "mirror":
+        # A directory where the audit mirror belongs makes the durable
+        # append fail with a real OSError after the row is inserted.
+        mirror.mkdir(parents=True)
+    else:
+        def unavailable(*_args, **_kwargs):
+            raise cost.CostStoreUnavailable()
+
+        monkeypatch.setattr(interactive, "CostLedger", unavailable)
+
+    try:
+        with fail_if_blocked():
+            result = interactive.run_interactive_browser(
+                "Open https://example.com and report the page title",
+                provider=provider,
+                allow_hosted_browser=True,
+                max_cost_usd=0.25,
+            )
+    finally:
+        if holder is not None:
+            os.close(holder)
+
+    expected_provider = "browserbase" if provider == "browserbase" else "browser-use-cloud"
+    assert result["status"] == "tool_setup_failed"
+    assert result["error"]["code"] == "hosted_cost_controls_unavailable"
+    assert result["evidence"] == {
+        "provider": expected_provider,
+        "session_id": "bfr-hosted-broken",
+    }
+    assert calls == []
+    db_path = state_dir() / "cost.db"
+    if db_path.exists():
+        with closing(sqlite3.connect(db_path)) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM costs").fetchone()[0] == 0
+    else:
+        assert broken == "ledger"

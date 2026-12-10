@@ -39,10 +39,17 @@ def fail_if_blocked():
     For tests that hold a lock and expect a bounded wait: if the bound
     regresses, the blocked call would otherwise hang the whole run. SIGALRM
     interrupts the blocking syscall and the handler's AssertionError
-    propagates out of it (PEP 475)."""
+    propagates out of it (PEP 475). It refuses to run inside another
+    SIGALRM timer (nesting, or pytest-timeout's signal method) rather than
+    silently replacing and then clearing that timer."""
 
     @contextmanager
     def guard(seconds: int = 5):
+        if seconds <= 0:
+            raise ValueError("fail_if_blocked needs a positive number of seconds")
+        if signal.getitimer(signal.ITIMER_REAL)[0] > 0:
+            raise RuntimeError("fail_if_blocked cannot run inside another SIGALRM timer")
+
         def _blocked(_signum, _frame):
             raise AssertionError(f"call blocked for more than {seconds}s")
 

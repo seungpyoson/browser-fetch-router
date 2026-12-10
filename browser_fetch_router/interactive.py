@@ -3,11 +3,12 @@ from __future__ import annotations
 import importlib
 import os
 import re
+import sqlite3
 from decimal import Decimal, InvalidOperation
 from math import isfinite
 from typing import Any
 
-from browser_fetch_router.cost import CostLedger
+from browser_fetch_router.cost import CostLedger, CostStoreUnavailable
 from browser_fetch_router.env_allowlist import provider_env
 from browser_fetch_router.paths import state_dir
 from browser_fetch_router.schema import envelope
@@ -318,22 +319,43 @@ def _hosted_limits(max_cost_usd: float) -> tuple[float, float, dict[str, Any] | 
     return cost_cap, daily_cap, None
 
 
+def _hosted_cost_controls_unavailable(provider: str, session_id: str) -> dict[str, Any]:
+    return envelope(
+        command="interactive-browser",
+        status="tool_setup_failed",
+        provider=provider,
+        error={
+            "code": "hosted_cost_controls_unavailable",
+            "message": "Hosted browser cost ledger is unavailable; no paid call was made.",
+        },
+        evidence={"provider": provider, "session_id": session_id},
+    )
+
+
 def _reserve_hosted_or_error(
     *,
     provider: str,
     session_id: str,
     cost_cap: float,
     daily_cap: float,
-) -> tuple[CostLedger, str | bool, dict[str, Any] | None]:
-    ledger = CostLedger(state_dir() / "cost.db")
-    reservation = _reserve_hosted_cost(
-        ledger,
-        session_id,
-        provider,
-        cost_cap,
-        request_cap=cost_cap,
-        daily_cap=daily_cap,
-    )
+) -> tuple[CostLedger | None, str | bool, dict[str, Any] | None]:
+    """Reserve the hosted call's cost, or return the envelope that stops it.
+
+    Fails closed: if the ledger cannot be opened or the reservation cannot
+    be recorded (including a `cost.jsonl` mirror lock that is not freed in
+    time), the reservation is rolled back and no provider is dispatched."""
+    try:
+        ledger = CostLedger(state_dir() / "cost.db")
+        reservation = _reserve_hosted_cost(
+            ledger,
+            session_id,
+            provider,
+            cost_cap,
+            request_cap=cost_cap,
+            daily_cap=daily_cap,
+        )
+    except (CostStoreUnavailable, sqlite3.Error, OSError):
+        return None, False, _hosted_cost_controls_unavailable(provider, session_id)
     if reservation:
         return ledger, reservation, None
     return ledger, reservation, _cost_cap_exceeded(
