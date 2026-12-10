@@ -65,3 +65,39 @@ def fail_if_blocked():
             signal.signal(signal.SIGALRM, previous)
 
     return guard
+
+
+class _PlainFloatSum:
+    """SQLite's SUM before 3.43: REAL values added in order in binary
+    floating point. 3.43 switched to Kahan-Babuska-Neumaier summation."""
+
+    def __init__(self):
+        self.total = None
+
+    def step(self, value):
+        if isinstance(value, (int, float)):
+            self.total = (0.0 if self.total is None else self.total) + value
+
+    def finalize(self):
+        return self.total
+
+
+@pytest.fixture
+def emulate_plain_float_sum(monkeypatch):
+    """Call to make every cost.db connection cost.py opens use SQLite's SUM
+    from before 3.43, so cap tests do not depend on the local SQLite.
+    Under it, 49 rows of 0.001 sum to 0.04900000000000004."""
+    from browser_fetch_router import cost
+
+    def apply():
+        real_connect = cost._connect
+
+        @contextmanager
+        def connect(path, **kwargs):
+            with real_connect(path, **kwargs) as conn:
+                conn.create_aggregate("SUM", 1, _PlainFloatSum)
+                yield conn
+
+        monkeypatch.setattr(cost, "_connect", connect)
+
+    return apply

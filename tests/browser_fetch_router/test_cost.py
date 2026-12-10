@@ -953,19 +953,30 @@ class _LockCrossesMidnight:
         return getattr(self._conn, name)
 
 
-def _cross_midnight_on_lock(monkeypatch):
-    """Make cost.py's wall clock (both `time.time()` and `datetime.now`)
-    read 23:59:59.9 UTC until a cost.db write lock is taken and 00:00:00.1
-    the next day from then on. Construct stores before calling this."""
+def _set_cost_wall_clock(monkeypatch, now):
+    """Make cost.py's wall clock, both `time.time()` and `datetime.now`,
+    read the returned clock's `now`."""
     from browser_fetch_router import cost
 
-    clock = _WallClock(_BEFORE_MIDNIGHT)
+    clock = _WallClock(now)
 
     class ClockDatetime(datetime):
         @classmethod
         def now(cls, tz=None):
             return datetime.fromtimestamp(clock.now, tz)
 
+    monkeypatch.setattr(cost, "time", clock)
+    monkeypatch.setattr(cost, "datetime", ClockDatetime)
+    return clock
+
+
+def _cross_midnight_on_lock(monkeypatch):
+    """Make cost.py's wall clock read 23:59:59.9 UTC until a cost.db write
+    lock is taken and 00:00:00.1 the next day from then on. Construct
+    stores before calling this."""
+    from browser_fetch_router import cost
+
+    clock = _set_cost_wall_clock(monkeypatch, _BEFORE_MIDNIGHT)
     real_connect = cost._connect
 
     @contextmanager
@@ -973,8 +984,6 @@ def _cross_midnight_on_lock(monkeypatch):
         with real_connect(path, **kwargs) as conn:
             yield _LockCrossesMidnight(conn, clock)
 
-    monkeypatch.setattr(cost, "time", clock)
-    monkeypatch.setattr(cost, "datetime", ClockDatetime)
     monkeypatch.setattr(cost, "_connect", connect)
 
 
@@ -1096,3 +1105,196 @@ def test_circuit_breaker_opens_from_the_time_the_lock_is_taken(tmp_path, monkeyp
             "SELECT opened_until FROM circuit_breakers WHERE session_id = 's1'"
         ).fetchone()
     assert opened_until == _AFTER_MIDNIGHT + CIRCUIT_BREAKER_OPEN_SECONDS
+
+
+# --- Ledger amounts are validated when caps read them ------------------------
+
+_LEDGER_DAY = "2027-01-16"
+
+
+def _ledger_with_amount(tmp_path, monkeypatch, *, session_id, day, provider, amount):
+    """A metered store whose costs table holds one row with `amount`.
+
+    The table is created first without NOT NULL, as an older or damaged
+    store could be, so NULL can be stored too. cost.py's clock reads
+    `_LEDGER_DAY`."""
+    from contextlib import closing
+
+    db_path = tmp_path / "cost.db"
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute(
+            "CREATE TABLE costs (audit_id TEXT PRIMARY KEY, session_id TEXT, day TEXT, "
+            "provider TEXT, estimated_cost_usd REAL, created_at TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO costs VALUES ('bad-row', ?, ?, ?, ?, '2027-01-16T00:00:00+00:00')",
+            (session_id, day, provider, amount),
+        )
+    db_path, ledger, bucket = _metered_store(tmp_path)
+    assert bucket.consume(now=100.0)
+    _set_cost_wall_clock(monkeypatch, _AFTER_MIDNIGHT)
+    return db_path, ledger, bucket
+
+
+@pytest.mark.parametrize("metered", [True, False], ids=["reserve_metered", "reserve"])
+@pytest.mark.parametrize("scope", ["session", "day"])
+@pytest.mark.parametrize(
+    "bad_amount",
+    ["not-a-number", None, b"\x00", -0.001, float("inf")],
+    ids=["text", "null", "blob", "negative", "infinite"],
+)
+def test_unreadable_amount_in_cap_scope_fails_closed(
+    tmp_path,
+    monkeypatch,
+    metered,
+    scope,
+    bad_amount,
+):
+    """Finding: SUM counted a text amount as zero, so an unreadable row
+    freed budget. Any row the session or daily cap reads must be a finite,
+    non-negative number, or no reservation is made."""
+    from browser_fetch_router import cost
+
+    db_path, ledger, bucket = _ledger_with_amount(
+        tmp_path,
+        monkeypatch,
+        # The session scope is this session on any day; the day scope is
+        # any session today.
+        session_id="s1" if scope == "session" else "other",
+        day="2020-01-01" if scope == "session" else _LEDGER_DAY,
+        provider="parallel",
+        amount=bad_amount,
+    )
+    before = _rows(db_path)
+
+    with pytest.raises(cost.CostStoreUnavailable):
+        if metered:
+            _reserve_metered(ledger, bucket, "s1")
+        else:
+            ledger.reserve(
+                "s1",
+                "parallel",
+                0.001,
+                request_cap=0.001,
+                session_cap=0.05,
+                daily_cap=0.50,
+            )
+
+    # Nothing written: no row, no token, no lockout, no mirror line.
+    assert _rows(db_path) == before
+    assert not ledger.is_paid_disabled("s1")
+    assert not ledger.mirror_path.exists()
+    with pytest.raises(cost.CostStoreUnavailable):
+        if scope == "session":
+            ledger.session_total("s1")
+        else:
+            ledger.daily_total(_LEDGER_DAY)
+
+
+@pytest.mark.parametrize(
+    ("session_id", "day", "provider"),
+    [("s1", _LEDGER_DAY, "browser-use-cloud"), ("other", "2020-01-01", "parallel")],
+    ids=["other-pool", "other-session-and-day"],
+)
+def test_unreadable_amount_outside_cap_scope_is_not_read(
+    tmp_path,
+    monkeypatch,
+    session_id,
+    day,
+    provider,
+):
+    db_path, ledger, bucket = _ledger_with_amount(
+        tmp_path,
+        monkeypatch,
+        session_id=session_id,
+        day=day,
+        provider=provider,
+        amount="not-a-number",
+    )
+
+    assert _reserve_metered(ledger, bucket, "s1").status == "reserved"
+
+
+def test_plain_float_sum_emulation_drifts(tmp_path, emulate_plain_float_sum):
+    """Guards the emulation the cap-count tests rely on: under it, 49 rows
+    of 0.001 sum above 0.049."""
+    from contextlib import closing
+
+    from browser_fetch_router import cost
+
+    db_path = tmp_path / "cost.db"
+    CostLedger(db_path)
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.executemany(
+            "INSERT INTO costs VALUES (?, 's1', '2027-01-16', 'parallel', 0.001, 't')",
+            [(f"row-{index}",) for index in range(49)],
+        )
+    emulate_plain_float_sum()
+
+    with cost._connect(db_path) as conn:
+        assert conn.execute("SELECT SUM(estimated_cost_usd) FROM costs").fetchone() == (
+            0.04900000000000004,
+        )
+
+
+@pytest.mark.parametrize("sqlite_sum", ["native", "plain_float"])
+@pytest.mark.parametrize(
+    ("scope", "cap_rows"),
+    [("session", 50), ("day", 500)],
+)
+def test_cap_counts_are_exact_for_any_sqlite_sum(
+    tmp_path,
+    monkeypatch,
+    emulate_plain_float_sum,
+    sqlite_sum,
+    scope,
+    cap_rows,
+):
+    """Parallel's real caps, $0.05 a session and $0.50 a day at $0.001 a
+    call, are exactly 50 and 500 calls, even where SQLite's SUM drifts
+    above the true total."""
+    from contextlib import closing
+
+    from browser_fetch_router.read_web import (
+        PARALLEL_COST_POOL,
+        PARALLEL_DAILY_COST_CAP_USD,
+        PARALLEL_EXTRACT_COST_USD,
+        PARALLEL_SESSION_COST_CAP_USD,
+    )
+
+    assert (
+        PARALLEL_EXTRACT_COST_USD,
+        PARALLEL_SESSION_COST_CAP_USD,
+        PARALLEL_DAILY_COST_CAP_USD,
+    ) == (0.001, 0.05, 0.50)
+    db_path = tmp_path / "cost.db"
+    ledger = CostLedger(db_path)
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.executemany(
+            "INSERT INTO costs VALUES (?, ?, ?, 'parallel', 0.001, 't')",
+            [
+                (f"row-{index}", "s1" if scope == "session" else f"other-{index}", _LEDGER_DAY)
+                for index in range(cap_rows - 1)
+            ],
+        )
+    _set_cost_wall_clock(monkeypatch, _AFTER_MIDNIGHT)
+    if sqlite_sum == "plain_float":
+        emulate_plain_float_sum()
+
+    def reserve(session_id):
+        return ledger.reserve(
+            session_id,
+            "parallel",
+            PARALLEL_EXTRACT_COST_USD,
+            request_cap=PARALLEL_EXTRACT_COST_USD,
+            session_cap=PARALLEL_SESSION_COST_CAP_USD,
+            daily_cap=PARALLEL_DAILY_COST_CAP_USD,
+            pool=PARALLEL_COST_POOL,
+            session_lockout=False,
+        )
+
+    last_session = "s1" if scope == "session" else "last"
+    assert reserve(last_session)
+    assert reserve(last_session) is False
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM costs").fetchone() == (cap_rows,)

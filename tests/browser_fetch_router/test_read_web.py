@@ -1896,6 +1896,97 @@ def test_parallel_fallback_ignores_hosted_browser_spend(monkeypatch, tmp_path):
     )
 
 
+@pytest.mark.parametrize("sqlite_sum", ["native", "plain_float"])
+def test_parallel_real_session_cap_allows_exactly_fifty_calls(
+    monkeypatch,
+    tmp_path,
+    emulate_plain_float_sum,
+    sqlite_sum,
+):
+    """The real caps, unpatched: $0.05 a session at $0.001 a call is 50
+    calls, also where SQLite's SUM adds floats in order (before 3.43)."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PARALLEL_API_KEY", "test-parallel-key")
+    from browser_fetch_router import cost
+    from browser_fetch_router import read_web as module
+
+    assert module.PARALLEL_EXTRACT_COST_USD == 0.001
+    assert module.PARALLEL_SESSION_COST_CAP_USD == 0.05
+    clock = _FrozenClock(FROZEN_NOW)
+    monkeypatch.setattr(cost, "time", clock)
+    if sqlite_sum == "plain_float":
+        emulate_plain_float_sum()
+    calls = []
+
+    def counting_parallel(*args, **kwargs):
+        calls.append(True)
+        return _parallel_ok()
+
+    monkeypatch.setattr(module, "fetch_jina", _jina_insufficient)
+    monkeypatch.setattr(module, "fetch_parallel", counting_parallel)
+
+    statuses = []
+    for index in range(51):
+        # One token refills every 6 s (10 per 60 s), so the bucket never
+        # refuses here; only the session cap does.
+        clock.now = FROZEN_NOW + 6.0 * index
+        result = module.read_web(
+            f"https://example.com/real-cap-{index}",
+            allow_paid=True,
+            no_cache=True,
+            session_id="sess-real-cap",
+        )
+        statuses.append(result["status"])
+
+    assert statuses == ["ok"] * 50 + ["cost_cap_exceeded"]
+    assert result["error"]["code"] == "parallel_cost_cap_exceeded"
+    assert len(calls) == 50
+    assert len(_cost_rows("sess-real-cap")) == 50
+
+
+@pytest.mark.parametrize("scope", ["session", "day"])
+def test_parallel_unreadable_ledger_amount_blocks_call(monkeypatch, tmp_path, scope):
+    """A text amount in the cap's scope (SUM would count it as zero) means
+    spend cannot be read: no paid call, reported as needing repair."""
+    from contextlib import closing
+    from datetime import UTC, datetime
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PARALLEL_API_KEY", "test-parallel-key")
+    from browser_fetch_router import read_web as module
+    from browser_fetch_router.cost import CostLedger
+    from browser_fetch_router.paths import state_dir
+
+    _freeze_cost_clock(monkeypatch)
+    _seed_parallel_bucket(10.0)
+    CostLedger(state_dir() / "cost.db")
+    today = datetime.fromtimestamp(FROZEN_NOW, UTC).date().isoformat()
+    with closing(sqlite3.connect(state_dir() / "cost.db")) as conn, conn:
+        conn.execute(
+            "INSERT INTO costs VALUES ('bad-row', ?, ?, 'parallel', 'unreadable', 't')",
+            (
+                "sess-bad-amount" if scope == "session" else "sess-other",
+                "2020-01-01" if scope == "session" else today,
+            ),
+        )
+    seeded = _cost_rows()
+    monkeypatch.setattr(module, "fetch_jina", _jina_insufficient)
+    monkeypatch.setattr(module, "fetch_parallel", _forbidden_parallel)
+
+    result = module.read_web(
+        "https://example.com/bad-amount",
+        allow_paid=True,
+        no_cache=True,
+        session_id="sess-bad-amount",
+    )
+
+    assert result["status"] == "tool_setup_failed"
+    assert result["error"]["code"] == "parallel_cost_controls_unavailable"
+    assert result["error"]["reason"] == "ledger_unavailable"
+    assert _cost_rows() == seeded
+    assert _parallel_bucket_row() == (10.0, FROZEN_NOW)
+
+
 @pytest.mark.parametrize(
     "failure",
     [

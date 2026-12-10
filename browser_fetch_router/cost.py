@@ -9,6 +9,7 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Iterator, Literal
 
@@ -142,6 +143,45 @@ def _validated_bucket_state(
     ):
         raise CostStoreUnavailable()
     return tokens, updated_at
+
+
+def _exact_usd(value: float) -> Decimal:
+    """`value` as the decimal it prints as: 0.001 is exactly Decimal("0.001").
+
+    Cap checks add and compare these, never binary floats, so the counts
+    the caps imply hold exactly: fifty $0.001 rows are exactly $0.05. A
+    float sum can drift either way (49 x 0.001 is 0.04900000000000004
+    under plain addition, which SQLite's SUM used before 3.43)."""
+    return Decimal(repr(value))
+
+
+def _spent_usd(
+    conn: sqlite3.Connection,
+    where: str,
+    params: tuple[object, ...],
+) -> Decimal:
+    """Exact total of the cost rows matching `where` (a fixed SQL
+    fragment; values go in `params`).
+
+    Fails closed. The REAL column accepts text, and SUM counts text and
+    NULL as zero, so one unreadable row would silently free budget. Any
+    row whose amount is not a finite, non-negative number (NULL, text,
+    blob, infinite or negative) means spend cannot be read, and raises
+    CostStoreUnavailable: the ledger needs repair before more paid calls."""
+    total = Decimal(0)
+    rows = conn.execute(
+        f"SELECT estimated_cost_usd FROM costs WHERE {where}",
+        params,
+    )
+    for (value,) in rows:
+        if (
+            type(value) not in (int, float)
+            or not math.isfinite(value)
+            or value < 0
+        ):
+            raise CostStoreUnavailable()
+        total += _exact_usd(value)
+    return total
 
 
 def _remaining_seconds(
@@ -438,20 +478,22 @@ class CostLedger:
                     placeholders = ", ".join("?" for _ in ordered_pool)
                     pool_filter = f" AND provider IN ({placeholders})"
                     pool_params = ordered_pool
-                session_total = conn.execute(
-                    "SELECT COALESCE(SUM(estimated_cost_usd), 0) FROM costs WHERE session_id = ?"
-                    + pool_filter,
+                session_total = _spent_usd(
+                    conn,
+                    "session_id = ?" + pool_filter,
                     (session_id, *pool_params),
-                ).fetchone()[0]
-                daily_total = conn.execute(
-                    "SELECT COALESCE(SUM(estimated_cost_usd), 0) FROM costs WHERE day = ?"
-                    + pool_filter,
+                )
+                daily_total = _spent_usd(
+                    conn,
+                    "day = ?" + pool_filter,
                     (today, *pool_params),
-                ).fetchone()[0]
-                if session_total + amount > session_cap and not session_lockout:
+                )
+                charge = _exact_usd(amount)
+                over_session_cap = session_total + charge > _exact_usd(session_cap)
+                if over_session_cap and not session_lockout:
                     conn.execute("ROLLBACK")
                     return refused
-                if session_total + amount > session_cap:
+                if over_session_cap:
                     # Mark session as paid-disabled so subsequent attempts short-circuit.
                     conn.execute(
                         "INSERT OR REPLACE INTO paid_disabled_sessions(session_id, reason, created_at) VALUES (?, ?, ?)",
@@ -459,7 +501,7 @@ class CostLedger:
                     )
                     conn.execute("COMMIT")
                     return refused
-                if daily_total + amount > daily_cap:
+                if daily_total + charge > _exact_usd(daily_cap):
                     conn.execute("ROLLBACK")
                     return refused
                 if bucket is not None:
@@ -547,18 +589,12 @@ class CostLedger:
 
     def session_total(self, session_id: str) -> float:
         with _connect(self.path) as conn:
-            return float(conn.execute(
-                "SELECT COALESCE(SUM(estimated_cost_usd), 0) FROM costs WHERE session_id = ?",
-                (session_id,),
-            ).fetchone()[0])
+            return float(_spent_usd(conn, "session_id = ?", (session_id,)))
 
     def daily_total(self, day: str | None = None) -> float:
         day = day or datetime.now(UTC).date().isoformat()
         with _connect(self.path) as conn:
-            return float(conn.execute(
-                "SELECT COALESCE(SUM(estimated_cost_usd), 0) FROM costs WHERE day = ?",
-                (day,),
-            ).fetchone()[0])
+            return float(_spent_usd(conn, "day = ?", (day,)))
 
     # --------- Paid-disabled sessions ---------------------------------------
 
