@@ -44,5 +44,16 @@ If that reservation cannot be recorded (the cost ledger cannot be opened, or
 its `cost.jsonl` audit mirror cannot be written or locked in time), no hosted
 call is made: `tool_setup_failed / hosted_cost_controls_unavailable`.
 
+If the ledger fails after a hosted call was dispatched (the reservation cannot
+be released or settled to the reported cost), the session's paid calls are
+disabled and the call returns `cost_cap_exceeded` with evidence
+`reason: cost_record_failed` and `ledger_operation: release | settle`. For a
+provider-reported overrun the session is disabled before its reservation is
+released, so a failed release leaves the session disabled and the reservation
+in place. If the session cannot be disabled either, the call returns
+`tool_setup_failed / hosted_cost_controls_unavailable` with evidence
+`paid_call_dispatched: true` and `session_disabled: false`; any reservation
+that was not released keeps counting against the session and daily caps.
+
 Secrets must come from documented environment variables or the user's local key
 registry. They must not be stored in docs, adapters, tests, or plugin files.

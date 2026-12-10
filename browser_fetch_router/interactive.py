@@ -20,6 +20,9 @@ HOSTED_BROWSER_DAILY_COST_CAP_ENV = "BFR_HOSTED_BROWSER_DAILY_COST_CAP_USD"
 # Hosted browsers share one budget. Other paid providers (read-web's
 # Parallel fallback) keep their own rows out of these session/daily totals.
 HOSTED_BROWSER_COST_POOL = frozenset({"browserbase", "browser-use-cloud"})
+# What a CostLedger call raises when its store or cost.jsonl mirror fails.
+# TimeoutError (a bounded mirror-lock wait) is an OSError.
+_LEDGER_ERRORS = (CostStoreUnavailable, sqlite3.Error, OSError)
 
 _PROVIDER_CAPABILITIES: tuple[dict[str, Any], ...] = (
     {
@@ -277,6 +280,75 @@ def _provider_result_envelope(result: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def _disable_paid_session(ledger: CostLedger, session_id: str, reason: str) -> bool:
+    """Disable paid calls for the session; return whether it is disabled.
+
+    `disable_session` commits its row and then mirrors to cost.jsonl, so
+    an error can come after the session was in fact disabled. On error
+    the outcome is read back rather than assumed either way."""
+    try:
+        ledger.disable_session(session_id, reason)
+        return True
+    except _LEDGER_ERRORS:
+        pass
+    try:
+        return ledger.is_paid_disabled(session_id)
+    except _LEDGER_ERRORS:
+        return False
+
+
+def _cost_record_failed(
+    *,
+    ledger: CostLedger,
+    session_id: str,
+    provider: str,
+    cost_cap: float,
+    operation: str,
+) -> dict[str, Any]:
+    """The ledger could not record a paid call's outcome; stop paid calls.
+
+    The session is disabled so no later call in it relies on a ledger
+    that may not hold this call's cost. If even that fails, the caller is
+    told that cost controls are unavailable rather than that the session
+    is disabled."""
+    if _disable_paid_session(ledger, session_id, "cost_record_failed"):
+        return _cost_cap_exceeded(
+            provider=provider,
+            session_id=session_id,
+            max_cost_usd=cost_cap,
+            reason="cost_record_failed",
+            evidence={"ledger_operation": operation},
+        )
+    return _hosted_cost_controls_unavailable(
+        provider,
+        session_id,
+        after_paid_call={"reason": "cost_record_failed", "ledger_operation": operation},
+    )
+
+
+def _release_or_error(
+    *,
+    ledger: CostLedger,
+    reservation: str | bool,
+    session_id: str,
+    provider: str,
+    cost_cap: float,
+) -> dict[str, Any] | None:
+    """Release a reservation after a hosted call, or return the envelope
+    that stops the session when the release cannot be recorded."""
+    try:
+        ledger.release(reservation)
+    except _LEDGER_ERRORS:
+        return _cost_record_failed(
+            ledger=ledger,
+            session_id=session_id,
+            provider=provider,
+            cost_cap=cost_cap,
+            operation="release",
+        )
+    return None
+
+
 def _record_reported_hosted_cost(
     *,
     ledger: CostLedger,
@@ -287,14 +359,21 @@ def _record_reported_hosted_cost(
     cost_cap: float,
     daily_cap: float,
 ) -> dict[str, Any] | None:
-    if ledger.settle(reservation, float(reported_cost)):
+    # `settle` returns False when no row matches and raises when the
+    # ledger or its cost.jsonl mirror fails. Both mean the call's cost is
+    # not recorded as reported.
+    try:
+        settled = ledger.settle(reservation, float(reported_cost))
+    except _LEDGER_ERRORS:
+        settled = False
+    if settled:
         return None
-    ledger.disable_session(session_id, "cost_record_failed")
-    return _cost_cap_exceeded(
-        provider=provider,
+    return _cost_record_failed(
+        ledger=ledger,
         session_id=session_id,
-        max_cost_usd=cost_cap,
-        reason="cost_record_failed",
+        provider=provider,
+        cost_cap=cost_cap,
+        operation="settle",
     )
 
 
@@ -319,16 +398,34 @@ def _hosted_limits(max_cost_usd: float) -> tuple[float, float, dict[str, Any] | 
     return cost_cap, daily_cap, None
 
 
-def _hosted_cost_controls_unavailable(provider: str, session_id: str) -> dict[str, Any]:
+def _hosted_cost_controls_unavailable(
+    provider: str,
+    session_id: str,
+    *,
+    after_paid_call: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """`after_paid_call` is None when the ledger failed before dispatch.
+    Otherwise it carries the evidence of a ledger failure after a hosted
+    call was dispatched that also left the session not disabled."""
+    if after_paid_call is None:
+        message = "Hosted browser cost ledger is unavailable; no paid call was made."
+        extra: dict[str, Any] = {}
+    else:
+        message = (
+            "Hosted browser cost ledger failed after a paid call was dispatched; "
+            "its cost may be unrecorded and paid calls could not be disabled for "
+            "this session."
+        )
+        extra = {"paid_call_dispatched": True, "session_disabled": False, **after_paid_call}
     return envelope(
         command="interactive-browser",
         status="tool_setup_failed",
         provider=provider,
         error={
             "code": "hosted_cost_controls_unavailable",
-            "message": "Hosted browser cost ledger is unavailable; no paid call was made.",
+            "message": message,
         },
-        evidence={"provider": provider, "session_id": session_id},
+        evidence={"provider": provider, "session_id": session_id, **extra},
     )
 
 
@@ -354,7 +451,7 @@ def _reserve_hosted_or_error(
             request_cap=cost_cap,
             daily_cap=daily_cap,
         )
-    except (CostStoreUnavailable, sqlite3.Error, OSError):
+    except _LEDGER_ERRORS:
         return None, False, _hosted_cost_controls_unavailable(provider, session_id)
     if reservation:
         return ledger, reservation, None
@@ -379,17 +476,31 @@ def _finalize_hosted_result(
 ) -> dict[str, Any]:
     reported_cost = _reported_cost(result.get("evidence"))
     if reported_cost is not None and reported_cost > Decimal(str(cost_cap)):
-        ledger.release(reservation)
-        ledger.disable_session(session_id, "provider_overrun")
+        overrun_evidence: dict[str, Any] = {
+            "reported_total_cost_usd": str(reported_cost),
+            "provider_evidence": result.get("evidence"),
+        }
+        # Disable before releasing: if the session cannot be disabled, the
+        # reservation stays, so this call's spend still counts against the
+        # session and daily caps.
+        if not _disable_paid_session(ledger, session_id, "provider_overrun"):
+            return _hosted_cost_controls_unavailable(
+                provider,
+                session_id,
+                after_paid_call={"reason": "provider_reported_overrun", **overrun_evidence},
+            )
+        try:
+            ledger.release(reservation)
+        except _LEDGER_ERRORS:
+            # The session is already disabled; a reservation left in place
+            # overstates spend rather than hiding it.
+            overrun_evidence["reservation_release_failed"] = True
         return _cost_cap_exceeded(
             provider=provider,
             session_id=session_id,
             max_cost_usd=cost_cap,
             reason="provider_reported_overrun",
-            evidence={
-                "reported_total_cost_usd": str(reported_cost),
-                "provider_evidence": result.get("evidence"),
-            },
+            evidence=overrun_evidence,
         )
     if result.get("status") != "ok":
         return _finalize_hosted_failure(
@@ -415,7 +526,15 @@ def _finalize_hosted_result(
         if cost_error:
             return cost_error
     elif release_unreported_success:
-        ledger.release(reservation)
+        release_error = _release_or_error(
+            ledger=ledger,
+            reservation=reservation,
+            session_id=session_id,
+            provider=provider,
+            cost_cap=cost_cap,
+        )
+        if release_error:
+            return release_error
     return _provider_result_envelope(result)
 
 
@@ -443,7 +562,15 @@ def _finalize_hosted_failure(
         if cost_error:
             return cost_error
     else:
-        ledger.release(reservation)
+        release_error = _release_or_error(
+            ledger=ledger,
+            reservation=reservation,
+            session_id=session_id,
+            provider=provider,
+            cost_cap=cost_cap,
+        )
+        if release_error:
+            return release_error
     return _provider_result_envelope(result)
 
 
@@ -487,7 +614,15 @@ def _run_browserbase(
             max_duration_sec=max_duration_sec,
         )
     except Exception:
-        ledger.release(reservation)
+        release_error = _release_or_error(
+            ledger=ledger,
+            reservation=reservation,
+            session_id=session_id,
+            provider="browserbase",
+            cost_cap=cost_cap,
+        )
+        if release_error:
+            return release_error
         return _provider_result_envelope({
             "status": "provider_unavailable",
             "provider": "browserbase",
@@ -548,7 +683,15 @@ def _run_cloud(
             max_cost_usd=cost_cap,
         )
     except Exception:
-        ledger.release(reservation)
+        release_error = _release_or_error(
+            ledger=ledger,
+            reservation=reservation,
+            session_id=session_id,
+            provider="browser-use-cloud",
+            cost_cap=cost_cap,
+        )
+        if release_error:
+            return release_error
         return _provider_result_envelope({
             "status": "provider_unavailable",
             "provider": "browser-use-cloud",
