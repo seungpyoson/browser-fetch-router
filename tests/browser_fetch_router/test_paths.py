@@ -1,10 +1,12 @@
-"""Regression tests for paths.atomic_write_bytes."""
+"""Regression tests for paths.atomic_write_bytes and append_durable_line."""
 
+import fcntl
 import os
+import time
 
 import pytest
 
-from browser_fetch_router.paths import atomic_write_bytes
+from browser_fetch_router.paths import append_durable_line, atomic_write_bytes
 
 
 def test_atomic_write_bytes_writes_and_replaces(tmp_path):
@@ -172,3 +174,23 @@ def test_atomic_write_bytes_does_not_modify_other_hardlink(tmp_path):
         "alias kept the same inode — atomic_write_bytes did not replace"
     )
     assert alias.read_bytes() == b"# new bytes\n"
+
+
+def test_append_durable_line_lock_timeout_writes_nothing(tmp_path, fail_if_blocked):
+    path = tmp_path / "log.jsonl"
+    path.write_bytes(b"first\n")
+    # flock conflicts between separate open file descriptions, so a second
+    # fd in this process stands in for another writer holding the lock.
+    holder = os.open(path, os.O_RDWR)
+    try:
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        started = time.monotonic()
+        with fail_if_blocked(), pytest.raises(TimeoutError, match="append_lock_timeout"):
+            append_durable_line(path, b"second\n", lock_timeout_seconds=0.05)
+        assert time.monotonic() - started < 1.0
+        assert path.read_bytes() == b"first\n"
+    finally:
+        os.close(holder)
+
+    append_durable_line(path, b"second\n", lock_timeout_seconds=0.05)
+    assert path.read_bytes() == b"first\nsecond\n"

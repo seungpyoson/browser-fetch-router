@@ -63,6 +63,29 @@ def write_all(fd: int, data: bytes) -> None:
         view = view[n:]
 
 
+def _flock_exclusive(fd: int, deadline: float | None, *, timeout_code: str) -> None:
+    """Take an exclusive flock on `fd`.
+
+    With `deadline` None, block until the lock is free. Otherwise retry
+    a non-blocking flock until the `time.monotonic()` deadline and raise
+    `TimeoutError(timeout_code)` once it passes.
+    """
+    if deadline is None:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except OSError as exc:
+            if exc.errno not in {errno.EACCES, errno.EAGAIN}:
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(timeout_code) from None
+            time.sleep(min(0.01, remaining))
+
+
 class SentinelLock:
     """fcntl.flock around a sentinel file kept SEPARATE from the data file.
 
@@ -99,20 +122,7 @@ class SentinelLock:
                 deadline = time.monotonic() + max(0.0, self.timeout_seconds)
             else:
                 deadline = None
-            if deadline is None:
-                fcntl.flock(self._fd, fcntl.LOCK_EX)
-            else:
-                while True:
-                    try:
-                        fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        break
-                    except OSError as exc:
-                        if exc.errno not in {errno.EACCES, errno.EAGAIN}:
-                            raise
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            raise TimeoutError("sentinel_lock_timeout") from None
-                        time.sleep(min(0.01, remaining))
+            _flock_exclusive(self._fd, deadline, timeout_code="sentinel_lock_timeout")
         except BaseException:
             os.close(self._fd)
             self._fd = None
@@ -221,7 +231,13 @@ def backup_corrupt_file(path: Path) -> None:
         pass
 
 
-def append_durable_line(path: Path, line: bytes, *, mode: int = 0o600) -> None:
+def append_durable_line(
+    path: Path,
+    line: bytes,
+    *,
+    mode: int = 0o600,
+    lock_timeout_seconds: float | None = None,
+) -> None:
     """Atomically append `line` to `path` with crash-safe durability.
 
     Single source of truth for the append-only JSONL writer pattern in
@@ -259,6 +275,12 @@ def append_durable_line(path: Path, line: bytes, *, mode: int = 0o600) -> None:
     The line bytes MUST end with `\\n`. Caller's responsibility to
     encode and terminate; the helper does not append separators.
 
+    `lock_timeout_seconds` bounds the wait for the flock. None (the
+    default) waits as long as it takes. With a bound, a writer that
+    cannot get the lock in time raises `TimeoutError` (an `OSError`)
+    and writes nothing; use it when the caller holds another lock that
+    other processes wait on.
+
     Class fix for r15-01. Replaces inlined `os.open + flock + write_all
     + close` blocks at audit.append_audit and cost.CostLedger._mirror —
     both previously omitted fsync. Future append-log writers route
@@ -266,11 +288,16 @@ def append_durable_line(path: Path, line: bytes, *, mode: int = 0o600) -> None:
     `test_no_adhoc_persistent_writes` fails the build for any production
     `os.open(O_APPEND)` outside `paths.py`.
     """
+    deadline = (
+        None
+        if lock_timeout_seconds is None
+        else time.monotonic() + max(0.0, lock_timeout_seconds)
+    )
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, mode)
     locked = False
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        _flock_exclusive(fd, deadline, timeout_code="append_lock_timeout")
         locked = True
         write_all(fd, line)
         # Durability: bytes must be on disk before we drop the lock.

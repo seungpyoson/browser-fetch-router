@@ -745,6 +745,30 @@ def test_reserve_metered_rate_limited_writes_no_row(tmp_path):
     assert _rows(db_path) == ([("s1", "parallel", 0.001)], (0.0, 100.0))
 
 
+def test_reserve_metered_rate_limit_keeps_clock_correction(tmp_path):
+    db_path, ledger, bucket = _metered_store(tmp_path)
+    # The clock ran fast: a burst drains the bucket at a future time.
+    for _ in range(10):
+        assert _reserve_metered(ledger, bucket, now=10_000.0).status == "reserved"
+    assert _reserve_metered(ledger, bucket, now=10_000.0).status == "rate_limited"
+
+    # After the clock is corrected, the refusal clamps the stored timestamp
+    # to one refill window ahead and saves that clamp.
+    refused = _reserve_metered(ledger, bucket, now=103.0)
+    assert refused.status == "rate_limited"
+    assert refused.retry_after_seconds == pytest.approx(66.0)
+    assert _rows(db_path)[1] == (0.0, 163.0)
+
+    # The returned delay is actionable: the retry succeeds.
+    retried = _reserve_metered(
+        ledger,
+        bucket,
+        now=103.0 + refused.retry_after_seconds,
+    )
+    assert retried.status == "reserved"
+    assert len(_rows(db_path)[0]) == 11
+
+
 @pytest.mark.parametrize(
     "overrides",
     [
@@ -804,3 +828,39 @@ def test_mirror_failure_rolls_back_reservation(tmp_path, metered):
             )
 
     assert _rows(db_path) == ([], (9.0, 100.0))
+
+
+def test_mirror_lock_wait_is_bounded_while_cost_db_is_locked(
+    tmp_path,
+    monkeypatch,
+    fail_if_blocked,
+):
+    import fcntl
+    import os
+
+    import browser_fetch_router.cost as cost
+
+    db_path, ledger, bucket = _metered_store(tmp_path)
+    assert bucket.consume(now=100.0)
+    ledger.mirror_path.write_bytes(b"")
+    monkeypatch.setattr(cost, "MIRROR_LOCK_TIMEOUT_SECONDS", 0.05)
+    # Another writer holds the cost.jsonl flock. flock conflicts between
+    # separate open file descriptions, so a second fd here stands in for it.
+    holder = os.open(ledger.mirror_path, os.O_RDWR)
+    try:
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        started = time.monotonic()
+        with fail_if_blocked(), pytest.raises(TimeoutError):
+            _reserve_metered(ledger, bucket)
+        # Bounded by the mirror timeout, far below sqlite's busy timeout.
+        assert time.monotonic() - started < 1.0
+        # Rolled back: no row, no token spent, no mirror line.
+        assert _rows(db_path) == ([], (9.0, 100.0))
+        assert ledger.mirror_path.read_bytes() == b""
+        # The cost.db write lock was released: another writer gets through.
+        assert bucket.consume(now=100.0)
+    finally:
+        os.close(holder)
+
+    assert _reserve_metered(ledger, bucket).status == "reserved"
+    assert _rows(db_path) == ([("s1", "parallel", 0.001)], (7.0, 100.0))

@@ -467,7 +467,8 @@ def _capped_parallel_fetch(
             code="parallel_session_id_missing",
             message="A session id is required to account Parallel spend",
         )
-    if _parallel.require_key() is None:
+    api_key = _parallel.require_key()
+    if api_key is None:
         return _parallel.key_missing_result(url)
     bucket_config = PROVIDER_BUCKETS["parallel"]
     cost_db = state_dir() / "cost.db"
@@ -512,8 +513,9 @@ def _capped_parallel_fetch(
         )
     # Every dispatched call keeps its ledger row, including failures and
     # exceptions: whether Parallel bills a failed request is not known, so
-    # the ledger records the attempt.
-    return fetch_parallel(url, ctx, http_client=http_client)
+    # the ledger records the attempt. The key validated above is the one
+    # sent, so the environment is not read a second time.
+    return fetch_parallel(url, ctx, http_client=http_client, api_key=api_key)
 
 
 def _parallel_local_result(

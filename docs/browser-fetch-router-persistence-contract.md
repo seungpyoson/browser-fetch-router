@@ -41,6 +41,12 @@ Lock-sentinel files (`.approvals.lock`, `sessions/.<sid>.lock`, etc.) are
 NOT a store shape — they hold no data. They only need flock semantics +
 0o600 mode, which `SentinelLock` provides.
 
+Lock order for the cost store: the `cost.db` write lock (`BEGIN IMMEDIATE`)
+first, then the `cost.jsonl` flock, never the reverse. A reservation writes
+its mirror line while it holds the `cost.db` write lock, so that flock wait
+is bounded (`cost.MIRROR_LOCK_TIMEOUT_SECONDS`); on timeout the reservation
+is rolled back and no paid call is made.
+
 ## Invariants
 
 Each invariant has a single-letter ID for cross-referencing. The applicable

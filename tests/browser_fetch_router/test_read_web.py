@@ -206,8 +206,9 @@ def test_router_uses_distinct_provider_scoped_clients(monkeypatch, tmp_path):
             "error": {"code": "jina_low_quality"},
         }
 
-    def fake_parallel(url, ctx, *, http_client=None):
+    def fake_parallel(url, ctx, *, http_client=None, api_key=None):
         seen["parallel"] = (ctx, http_client)
+        seen["parallel_key"] = api_key
         return {
             "status": "ok",
             "provider": "parallel",
@@ -240,6 +241,8 @@ def test_router_uses_distinct_provider_scoped_clients(monkeypatch, tmp_path):
     assert actual_parallel_client is parallel_client
     assert actual_parallel_client is not actual_jina_client
     assert credential == SYNTHETIC_JINA_KEY
+    # The key validated before the reservation is the one handed over.
+    assert seen["parallel_key"] == "test-parallel-key"
     for ctx in (jina_ctx, parallel_ctx):
         assert "http_client" not in ctx
         assert "credential" not in ctx
@@ -954,6 +957,7 @@ def test_shared_parallel_cache_reused_without_allow_paid_across_jina_modes(
 
 def test_no_cache_bypasses_shared_parallel_cache_and_locks(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PARALLEL_API_KEY", "test-parallel-key")
     from browser_fetch_router import read_web as module
 
     monkeypatch.setattr(
@@ -979,7 +983,16 @@ def test_no_cache_bypasses_shared_parallel_cache_and_locks(monkeypatch, tmp_path
             "error": None,
         },
     )
-    module.read_web("https://example.com/no-cache", allow_paid=True, session_id="test-session")
+    primed = module.read_web(
+        "https://example.com/no-cache",
+        allow_paid=True,
+        session_id="test-session",
+    )
+    # The priming call must reach Parallel and fill the shared cache, or the
+    # --no-cache assertions below would pass without a cache to bypass.
+    assert primed["status"] == "ok"
+    assert primed["provider"] == "parallel"
+    assert primed["evidence"]["cached"] is False
 
     def forbidden_lock(*_args, **_kwargs):
         raise AssertionError("--no-cache created an in-flight lock")
@@ -1998,14 +2011,19 @@ def test_parallel_missing_key_spends_no_token_and_writes_no_row(
     assert _parallel_bucket_row() == (10.0, FROZEN_NOW)
 
 
-@pytest.mark.parametrize("broken", ["bucket", "ledger", "mirror"])
+@pytest.mark.parametrize("broken", ["bucket", "ledger", "mirror", "mirror_locked"])
 def test_parallel_cost_controls_unavailable_blocks_call(
     monkeypatch,
     tmp_path,
     broken,
+    fail_if_blocked,
 ):
+    import fcntl
+    import os
+
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("PARALLEL_API_KEY", "test-parallel-key")
+    from browser_fetch_router import cost
     from browser_fetch_router import read_web as module
     from browser_fetch_router.cost import CostStoreUnavailable
     from browser_fetch_router.paths import state_dir
@@ -2017,23 +2035,36 @@ def test_parallel_cost_controls_unavailable_blocks_call(
         def __init__(self, *_args, **_kwargs):
             raise CostStoreUnavailable()
 
+    holder = None
     if broken == "bucket":
         monkeypatch.setattr(module, "TokenBucket", Broken)
     elif broken == "ledger":
         monkeypatch.setattr(module, "CostLedger", Broken)
-    else:
+    elif broken == "mirror":
         # A directory where the audit mirror belongs makes the durable
         # append fail with a real OSError after the row is inserted.
         (state_dir() / "cost.jsonl").mkdir()
+    else:
+        # Another writer holds the cost.jsonl flock past the bounded wait.
+        mirror = state_dir() / "cost.jsonl"
+        mirror.write_bytes(b"")
+        monkeypatch.setattr(cost, "MIRROR_LOCK_TIMEOUT_SECONDS", 0.05)
+        holder = os.open(mirror, os.O_RDWR)
+        fcntl.flock(holder, fcntl.LOCK_EX)
     monkeypatch.setattr(module, "fetch_jina", _jina_insufficient)
     monkeypatch.setattr(module, "fetch_parallel", _forbidden_parallel)
 
-    result = module.read_web(
-        "https://example.com/broken-controls",
-        allow_paid=True,
-        no_cache=True,
-        session_id="sess-broken",
-    )
+    try:
+        with fail_if_blocked():
+            result = module.read_web(
+                "https://example.com/broken-controls",
+                allow_paid=True,
+                no_cache=True,
+                session_id="sess-broken",
+            )
+    finally:
+        if holder is not None:
+            os.close(holder)
 
     assert result["status"] == "tool_setup_failed"
     assert result["error"]["code"] == "parallel_cost_controls_unavailable"

@@ -33,6 +33,8 @@ PROVIDER_BUCKETS: dict[str, dict[str, float]] = {
 CIRCUIT_BREAKER_THRESHOLD = 3
 CIRCUIT_BREAKER_OPEN_SECONDS = 300
 COST_STORE_INIT_TIMEOUT_SECONDS = 10.0
+# Longest wait for the cost.jsonl flock while the cost.db write lock is held.
+MIRROR_LOCK_TIMEOUT_SECONDS = 2.0
 
 _COST_SCHEMA_STATEMENTS = (
     """
@@ -295,9 +297,11 @@ class CostLedger:
     ) -> MeteredReservation:
         """`reserve` plus one token from `bucket`, in the same transaction.
 
-        The caps are checked first, then the token is taken. Either refusal
-        rolls back the whole transaction, so a refused attempt neither
-        spends a token nor writes a cost row. `bucket` must live in this
+        The caps are checked first, then the token is taken. A refused
+        attempt neither spends a token nor writes a cost row. A cap
+        refusal rolls the transaction back; a rate-limit refusal commits
+        only the bucket's refill state (including a clock-correction
+        clamp), as `TokenBucket.consume` does. `bucket` must live in this
         ledger's database."""
         if bucket.path.resolve() != self.path.resolve():
             raise ValueError(
@@ -419,7 +423,13 @@ class CostLedger:
                         now if now is not None else time.time(),
                     )
                     if not taken:
-                        conn.execute("ROLLBACK")
+                        # Nothing else has been written in this
+                        # transaction, and no token was debited. COMMIT
+                        # keeps the bucket's refilled and clock-clamped
+                        # state, as `TokenBucket.consume` does on refusal;
+                        # a ROLLBACK would discard the clamp and leave the
+                        # bucket stuck behind a bad future timestamp.
+                        conn.execute("COMMIT")
                         return MeteredReservation(
                             "rate_limited",
                             retry_after_seconds=retry_after,
@@ -433,16 +443,20 @@ class CostLedger:
                 # the ledger never keeps a charge for a call the caller will
                 # not make. A COMMIT failure after the line is written leaves
                 # a mirror entry with no row, which overstates spend rather
-                # than hiding it.
-                self._mirror({
-                    "event": "reserve",
-                    "audit_id": audit_id,
-                    "session_id": session_id,
-                    "provider": provider,
-                    "amount_usd": amount,
-                    "day": today,
-                    "ts": datetime.now(UTC).isoformat(),
-                })
+                # than hiding it. The cost.db write lock is held here, so the
+                # mirror flock wait is bounded (see `_mirror`).
+                self._mirror(
+                    {
+                        "event": "reserve",
+                        "audit_id": audit_id,
+                        "session_id": session_id,
+                        "provider": provider,
+                        "amount_usd": amount,
+                        "day": today,
+                        "ts": datetime.now(UTC).isoformat(),
+                    },
+                    lock_timeout_seconds=MIRROR_LOCK_TIMEOUT_SECONDS,
+                )
                 conn.execute("COMMIT")
             except BaseException:
                 if conn.in_transaction:
@@ -527,14 +541,32 @@ class CostLedger:
 
     # --------- Audit mirror -------------------------------------------------
 
-    def _mirror(self, event: dict[str, Any]) -> None:
+    def _mirror(
+        self,
+        event: dict[str, Any],
+        *,
+        lock_timeout_seconds: float | None = None,
+    ) -> None:
         # Routes through the package-wide append helper which enforces the
         # full append-log invariant set: atomic line append, crash-safe
         # durability (fsync), 0o600 permission. Inlining these primitives
         # here previously omitted fsync — see persistence-contract
         # invariant C / r15-01.
+        #
+        # Lock order: the cost.db write lock (BEGIN IMMEDIATE) first, then
+        # the cost.jsonl flock; never the reverse. `_reserve` mirrors while
+        # it holds the cost.db write lock, so it passes
+        # MIRROR_LOCK_TIMEOUT_SECONDS: a stuck cost.jsonl writer then fails
+        # that reservation (TimeoutError, rolled back) instead of holding
+        # every other cost.db writer behind it. `release`, `settle` and
+        # `disable_session` mirror after COMMIT, hold no cost.db lock, and
+        # may wait as long as it takes.
         line = (json.dumps(event, sort_keys=True) + "\n").encode("utf-8")
-        append_durable_line(self.mirror_path, line)
+        append_durable_line(
+            self.mirror_path,
+            line,
+            lock_timeout_seconds=lock_timeout_seconds,
+        )
 
 
 class TokenBucket:

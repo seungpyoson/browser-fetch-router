@@ -714,6 +714,25 @@ def test_parallel_extract_maps_missing_key_without_request(monkeypatch):
     assert client.requests == []
 
 
+def test_parallel_extract_sends_passed_key_without_reading_env(monkeypatch):
+    monkeypatch.setenv("PARALLEL_API_KEY", "env-key-not-sent")
+
+    def env_read(*_args, **_kwargs):
+        raise AssertionError("passed api_key still read the environment")
+
+    monkeypatch.setattr(parallel, "require_key", env_read)
+    client = _RequestClient(_Response(429, "{}"))
+
+    parallel.fetch(
+        "https://example.com/article",
+        {"allow_paid": True, "http_client": client},
+        api_key="validated-key",
+    )
+
+    assert len(client.requests) == 1
+    assert client.requests[0]["extra_headers"]["x-api-key"] == "validated-key"
+
+
 def test_parallel_extract_maps_rate_limit(monkeypatch):
     monkeypatch.setenv("PARALLEL_API_KEY", "test-parallel-key")
     client = _RequestClient(

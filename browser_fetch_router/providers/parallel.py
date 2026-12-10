@@ -42,10 +42,15 @@ def fetch(
     ctx: dict[str, Any],
     *,
     http_client: object | None = None,
+    api_key: str | None = None,
 ) -> dict[str, Any]:
     """Live Parallel Extract POST. Cost reservation/release is handled by the
     caller (read_web orchestration), since reservation requires a session_id
     and route policy that this adapter does not own.
+
+    `api_key` is the key the caller already validated; when it is given,
+    the environment is not read again, so the key that passed the
+    pre-reservation check is the one sent. Without it, `require_key()` runs.
 
     Raises SafetyError to the orchestrator (NOT swallowed) so SSRF / DNS
     rebinding / host-header-smuggling mid-flight surface as
@@ -57,7 +62,8 @@ def fetch(
             url=url,
             error={"code": "paid_fallback_not_allowed", "message": "Pass --allow-paid to enable Parallel Extract"},
         )
-    api_key = require_key()
+    if api_key is None:
+        api_key = require_key()
     if not api_key:
         return key_missing_result(url)
     client = http_client or ctx.get("http_client") or SafeHttpClient(
