@@ -135,6 +135,134 @@ def test_disable_session_blocks_future_reservations(tmp_path):
     )
 
 
+HOSTED_POOL = frozenset({"browserbase", "browser-use-cloud"})
+PARALLEL_POOL = frozenset({"parallel"})
+
+
+def test_pooled_reservation_ignores_other_pool_rows(tmp_path):
+    """Rows outside the pool count toward neither the session nor the daily total."""
+    ledger = CostLedger(tmp_path / "cost.sqlite3")
+    assert ledger.reserve(
+        "s1",
+        "parallel",
+        0.5,
+        request_cap=0.5,
+        session_cap=0.5,
+        daily_cap=0.5,
+        pool=PARALLEL_POOL,
+        session_lockout=False,
+    )
+
+    # Same session and day: hosted totals are still zero, so a full-cap
+    # hosted reservation fits.
+    assert ledger.reserve(
+        "s1",
+        "browser-use-cloud",
+        0.25,
+        request_cap=0.25,
+        session_cap=0.25,
+        daily_cap=0.25,
+        pool=HOSTED_POOL,
+    )
+    assert not ledger.is_paid_disabled("s1")
+
+    # An unpooled reservation still counts every row (0.75 total).
+    assert not ledger.reserve(
+        "s2", "parallel", 0.01, request_cap=0.01, session_cap=1.0, daily_cap=0.75
+    )
+
+
+def test_pooled_reservation_counts_rows_inside_the_pool(tmp_path):
+    ledger = CostLedger(tmp_path / "cost.sqlite3")
+    assert ledger.reserve(
+        "s1",
+        "browserbase",
+        0.25,
+        request_cap=0.25,
+        session_cap=0.5,
+        daily_cap=10.0,
+        pool=HOSTED_POOL,
+    )
+    assert not ledger.reserve(
+        "s1",
+        "browser-use-cloud",
+        0.25,
+        request_cap=0.25,
+        session_cap=0.25,
+        daily_cap=10.0,
+        pool=HOSTED_POOL,
+    )
+    assert ledger.is_paid_disabled("s1")
+
+
+def test_reserve_rejects_provider_outside_pool(tmp_path):
+    ledger = CostLedger(tmp_path / "cost.sqlite3")
+    with pytest.raises(ValueError, match="not in pool"):
+        ledger.reserve(
+            "s1",
+            "parallel",
+            0.001,
+            request_cap=0.001,
+            session_cap=0.05,
+            daily_cap=0.5,
+            pool=HOSTED_POOL,
+        )
+    assert ledger.session_total("s1") == 0
+
+
+def test_session_cap_without_lockout_refuses_but_does_not_disable(tmp_path):
+    ledger = CostLedger(tmp_path / "cost.sqlite3")
+    kwargs = dict(
+        request_cap=0.25,
+        session_cap=0.5,
+        daily_cap=10.0,
+        pool=PARALLEL_POOL,
+        session_lockout=False,
+    )
+    assert ledger.reserve("s1", "parallel", 0.25, **kwargs)
+    assert ledger.reserve("s1", "parallel", 0.25, **kwargs)
+    assert not ledger.reserve("s1", "parallel", 0.25, **kwargs)
+
+    assert not ledger.is_paid_disabled("s1")
+    # Hosted reservations in the same session are not locked out.
+    assert ledger.reserve(
+        "s1",
+        "browserbase",
+        0.25,
+        request_cap=0.25,
+        session_cap=0.25,
+        daily_cap=10.0,
+        pool=HOSTED_POOL,
+    )
+
+
+def test_reservation_without_lockout_ignores_existing_lockout(tmp_path):
+    ledger = CostLedger(tmp_path / "cost.sqlite3")
+    ledger.disable_session("s1", "provider_overrun")
+
+    assert ledger.reserve(
+        "s1",
+        "parallel",
+        0.001,
+        request_cap=0.001,
+        session_cap=0.05,
+        daily_cap=0.5,
+        pool=PARALLEL_POOL,
+        session_lockout=False,
+    )
+    # The lockout itself is untouched for lockout-honouring callers.
+    assert ledger.is_paid_disabled("s1")
+    assert not ledger.reserve(
+        "s1",
+        "browserbase",
+        0.01,
+        request_cap=0.25,
+        session_cap=1.0,
+        daily_cap=10.0,
+        pool=HOSTED_POOL,
+    )
+
+
 # --- Task 12: token bucket + circuit breaker -------------------------------
 
 

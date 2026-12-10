@@ -239,10 +239,21 @@ class CostLedger:
         request_cap: float,
         session_cap: float,
         daily_cap: float,
+        pool: frozenset[str] | None = None,
+        session_lockout: bool = True,
     ) -> str | bool:
         """Atomically check caps + insert a reservation. Returns the audit_id
         on success or False if any cap would be exceeded. Caller MUST call
-        release(audit_id) on provider failure."""
+        release(audit_id) on provider failure.
+
+        `pool` names the providers whose rows count toward the session and
+        daily totals; None counts every row. With `session_lockout=False`
+        the reservation neither honours nor writes paid_disabled_sessions:
+        a session-cap breach is refused like a daily-cap breach. Callers
+        with their own budget use both so they cannot exhaust, or be
+        locked out by, another provider's budget."""
+        if pool is not None and provider not in pool:
+            raise ValueError(f"provider {provider!r} is not in pool {sorted(pool)!r}")
         # Class-E: guard non-finite caps as operator config bugs and
         # non-finite amounts as caller-supplied data corruption. NaN
         # comparisons (`nan < 0`, `nan > x`) all return False — without
@@ -270,7 +281,7 @@ class CostLedger:
         # process that hits the cap between this pre-check and our own
         # transaction would otherwise let us insert a cost row for an
         # already-disabled session (Greptile #1 on commit 7ffd4c8).
-        if self.is_paid_disabled(session_id):
+        if session_lockout and self.is_paid_disabled(session_id):
             return False
         audit_id = str(uuid.uuid4())
         with _connect(self.path) as conn:
@@ -284,21 +295,33 @@ class CostLedger:
             # rejected reservation — so a small `amount` can still pass
             # the session_cap test even though the session is already
             # paid-disabled.
-            already_disabled = conn.execute(
+            already_disabled = session_lockout and conn.execute(
                 "SELECT 1 FROM paid_disabled_sessions WHERE session_id = ? LIMIT 1",
                 (session_id,),
-            ).fetchone()
-            if already_disabled is not None:
+            ).fetchone() is not None
+            if already_disabled:
                 conn.execute("ROLLBACK")
                 return False
+            pool_filter = ""
+            pool_params: tuple[str, ...] = ()
+            if pool is not None:
+                ordered_pool = tuple(sorted(pool))
+                placeholders = ", ".join("?" for _ in ordered_pool)
+                pool_filter = f" AND provider IN ({placeholders})"
+                pool_params = ordered_pool
             session_total = conn.execute(
-                "SELECT COALESCE(SUM(estimated_cost_usd), 0) FROM costs WHERE session_id = ?",
-                (session_id,),
+                "SELECT COALESCE(SUM(estimated_cost_usd), 0) FROM costs WHERE session_id = ?"
+                + pool_filter,
+                (session_id, *pool_params),
             ).fetchone()[0]
             daily_total = conn.execute(
-                "SELECT COALESCE(SUM(estimated_cost_usd), 0) FROM costs WHERE day = ?",
-                (today,),
+                "SELECT COALESCE(SUM(estimated_cost_usd), 0) FROM costs WHERE day = ?"
+                + pool_filter,
+                (today, *pool_params),
             ).fetchone()[0]
+            if session_total + amount > session_cap and not session_lockout:
+                conn.execute("ROLLBACK")
+                return False
             if session_total + amount > session_cap:
                 # Mark session as paid-disabled so subsequent attempts short-circuit.
                 conn.execute(

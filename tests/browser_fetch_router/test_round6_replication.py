@@ -1269,7 +1269,7 @@ def test_r6_g05_paid_fallback_cached_in_shared_namespace_with_parallel_ttl(
 
     monkeypatch.setattr(cache_mod.CacheStore, "write", spy_write)
 
-    out = read_web.read_web("https://example.com/article", allow_paid=True)
+    out = read_web.read_web("https://example.com/article", allow_paid=True, session_id="test-session")
     assert out["status"] == "ok"
     assert out["provider"] == "parallel"
     assert out["route"] == "jina-reader"

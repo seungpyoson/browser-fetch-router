@@ -49,6 +49,11 @@ authentication. An adapter must not read or embed the credential. Credential
 retrieval, validation, request construction, caching, and rate limiting stay in
 the shared CLI.
 
+Even with `--allow-paid`, the CLI makes at most 10 Parallel calls per minute
+per machine and records each call in the cost ledger, capped at $0.05 per
+session and $0.50 per day. See
+[the read-web contract](docs/browser-fetch-router-read-web-contract.md#paid-fallback).
+
 `browser-fetch-router doctor --json` reports only the local state
 `missing`, `malformed`, or `configured`, plus that authenticated opt-in is
 required. It does not make a Reader request or claim that the remote service

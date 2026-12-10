@@ -390,6 +390,7 @@ def test_read_web_paid_fallback_uses_parallel_extract_v1_response(monkeypatch, t
     payload = module.read_web(
         "https://example.com/article",
         allow_paid=True,
+        session_id="test-session",
         no_cache=True,
         http_client_factory=lambda provider: (
             client if provider == "parallel" else object()
@@ -450,6 +451,7 @@ def test_read_web_paid_fallback_uses_parallel_specific_default_timeout(monkeypat
     payload = module.read_web(
         "https://example.com/article",
         allow_paid=True,
+        session_id="test-session",
         no_cache=True,
     )
 

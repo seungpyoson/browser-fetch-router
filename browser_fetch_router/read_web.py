@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import sqlite3
 import sys
 from pathlib import Path
 from typing import Any, Callable
@@ -10,6 +11,7 @@ from browser_fetch_router.audit import sanitize_output_payload
 from browser_fetch_router.cache import CacheStore, InflightLock, ROUTE_TTLS, cache_key
 from browser_fetch_router.cost import (
     PROVIDER_BUCKETS,
+    CostLedger,
     CostStoreUnavailable,
     TokenBucket,
 )
@@ -32,6 +34,19 @@ REDDIT_HOSTS = {"reddit.com", "www.reddit.com", "old.reddit.com", "np.reddit.com
 JINA_ANONYMOUS_CACHE_NAMESPACE = "jina-reader:anonymous:v2"
 JINA_AUTHENTICATED_CACHE_NAMESPACE = "jina-reader:authenticated:v2"
 JINA_PARALLEL_CACHE_NAMESPACE = "jina-reader:parallel-fallback:v2"
+
+# Parallel Extract is listed at $1 per 1,000 URLs (docs.parallel.ai
+# pricing, as reported by a web search on 2026-12-10). Each fallback call
+# sends one URL, so the ledger records each call at this price.
+PARALLEL_EXTRACT_COST_USD = 0.001
+PARALLEL_SESSION_COST_CAP_USD = 0.05
+PARALLEL_DAILY_COST_CAP_USD = 0.50
+# Parallel has its own budget: hosted-browser spend does not count toward
+# it, and Parallel never locks a session out of hosted browsers.
+PARALLEL_COST_POOL = frozenset({"parallel"})
+# Results that prove no request reached Parallel; only these give the
+# reservation back.
+PARALLEL_NOT_SENT_ERROR_CODES = frozenset({"parallel_key_missing"})
 
 # Module-level fetch functions so tests can monkeypatch them.
 fetch_fxtwitter = _fxtwitter.fetch
@@ -412,7 +427,7 @@ def _maybe_paid_fallback(
                 code="provider_client_isolation_failed",
                 message="Jina and Parallel require distinct HTTP clients",
             )
-        return fetch_parallel(url, ctx, http_client=parallel_client)
+        return _capped_parallel_fetch(url, ctx, http_client=parallel_client)
 
     if cache is None or shared_key is None:
         return dispatch_parallel(), False, False
@@ -435,6 +450,98 @@ def _maybe_paid_fallback(
         return payload, True, False
     finally:
         shared_lock.release()
+
+
+def _capped_parallel_fetch(
+    url: str,
+    ctx: dict[str, Any],
+    *,
+    http_client: object | None,
+) -> dict[str, Any]:
+    """Make one paid Parallel call only after the shared rate bucket and the
+    cost ledger both allow it. Fails closed: if either control cannot be
+    checked, no paid call is made."""
+    session_id = ctx.get("session_id")
+    if not session_id:
+        return _parallel_local_result(
+            "usage_error",
+            code="parallel_session_id_missing",
+            message="A session id is required to account Parallel spend",
+        )
+    bucket_config = PROVIDER_BUCKETS["parallel"]
+    try:
+        bucket = TokenBucket(
+            state_dir() / "cost.db",
+            "parallel",
+            capacity=int(bucket_config["capacity"]),
+            refill_seconds=float(bucket_config["refill_seconds"]),
+        )
+        if not bucket.consume():
+            return _parallel_local_result(
+                "rate_limited",
+                code="parallel_local_rate_limited",
+                message="Parallel Extract is locally rate limited; no paid call was made",
+                retry_after_seconds=bucket.retry_after_seconds(),
+            )
+        ledger = CostLedger(state_dir() / "cost.db")
+        reservation = ledger.reserve(
+            session_id,
+            "parallel",
+            PARALLEL_EXTRACT_COST_USD,
+            request_cap=PARALLEL_EXTRACT_COST_USD,
+            session_cap=PARALLEL_SESSION_COST_CAP_USD,
+            daily_cap=PARALLEL_DAILY_COST_CAP_USD,
+            pool=PARALLEL_COST_POOL,
+            session_lockout=False,
+        )
+    except (CostStoreUnavailable, sqlite3.Error, OSError):
+        return _parallel_local_result(
+            "tool_setup_failed",
+            code="parallel_cost_controls_unavailable",
+            message="Parallel rate limiter or cost ledger is unavailable; no paid call was made",
+        )
+    if not reservation:
+        return _parallel_local_result(
+            "cost_cap_exceeded",
+            code="parallel_cost_cap_exceeded",
+            message="Parallel Extract cost cap reached; no paid call was made",
+            session_cap_usd=PARALLEL_SESSION_COST_CAP_USD,
+            daily_cap_usd=PARALLEL_DAILY_COST_CAP_USD,
+        )
+    # Every dispatched call keeps its ledger row, including failures and
+    # exceptions: whether Parallel bills a failed request is not known, so
+    # the ledger records the attempt. Only a result that proves no request
+    # was sent gives the reservation back.
+    result = fetch_parallel(url, ctx, http_client=http_client)
+    if (result.get("error") or {}).get("code") in PARALLEL_NOT_SENT_ERROR_CODES:
+        _release_parallel_reservation(ledger, reservation)
+    return result
+
+
+def _release_parallel_reservation(ledger: CostLedger, reservation: str | bool) -> None:
+    try:
+        ledger.release(reservation)
+    except (sqlite3.Error, OSError) as exc:
+        sys.stderr.write(
+            "[bfr] warning: parallel_reservation_release_failed: "
+            f"{type(exc).__name__}: {exc}\n"
+        )
+
+
+def _parallel_local_result(
+    status: str,
+    *,
+    code: str,
+    message: str,
+    **error_fields: Any,
+) -> dict[str, Any]:
+    return {
+        "status": status,
+        "provider": "parallel",
+        "route": "parallel",
+        "evidence": {},
+        "error": {"code": code, "message": message, **error_fields},
+    }
 
 
 def _shape_envelope(result: dict[str, Any], url: str, route: str) -> dict[str, Any]:

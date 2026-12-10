@@ -794,6 +794,60 @@ def test_cloud_default_daily_cap_allows_fresh_session_after_prior_cost(tmp_path,
     assert ledger.session_total("bfr-cloud-day-b") == pytest.approx(0.18)
 
 
+def test_cloud_cost_guard_ignores_parallel_spend_in_same_session(tmp_path, monkeypatch):
+    """A read-web Parallel row in the same BFR_SESSION_ID must not push the
+    hosted reservation over its session cap or lock the session out."""
+    from browser_fetch_router import interactive
+    from browser_fetch_router.cost import CostLedger
+    from browser_fetch_router.providers import browser_use_cloud
+
+    calls = []
+
+    def fake_run_task(**kwargs):
+        calls.append(kwargs)
+        return {
+            "status": "ok",
+            "provider": "browser-use-cloud",
+            "content_markdown": "Page title: Example Domain",
+            "evidence": {
+                "provider": "browser-use-cloud",
+                "session_id": "remote-1",
+                "remote_status": "stopped",
+                "step_count": 1,
+                "total_cost_usd": "0.18",
+            },
+        }
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("BFR_SESSION_ID", "bfr-shared-task")
+    monkeypatch.setenv("BROWSER_USE_API_KEY", "bu_secret")
+    monkeypatch.setattr(browser_use_cloud, "run_task", fake_run_task)
+
+    ledger = CostLedger(tmp_path / ".local" / "state" / "browser-fetch-router" / "cost.db")
+    assert ledger.reserve(
+        "bfr-shared-task",
+        "parallel",
+        0.001,
+        request_cap=0.001,
+        session_cap=0.05,
+        daily_cap=0.5,
+        pool=frozenset({"parallel"}),
+        session_lockout=False,
+    )
+
+    result = interactive.run_interactive_browser(
+        "Open https://example.com and report the page title",
+        provider="cloud",
+        allow_hosted_browser=True,
+        max_cost_usd=0.25,
+    )
+
+    assert result["status"] == "ok"
+    assert len(calls) == 1
+    assert not ledger.is_paid_disabled("bfr-shared-task")
+    assert ledger.session_total("bfr-shared-task") == pytest.approx(0.181)
+
+
 def test_cloud_configured_daily_cap_blocks_cross_session_call_before_provider(tmp_path, monkeypatch):
     from browser_fetch_router import interactive
     from browser_fetch_router.cost import CostLedger

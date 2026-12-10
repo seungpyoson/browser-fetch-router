@@ -16,6 +16,9 @@ from browser_fetch_router.session import current_session_id
 HOSTED_BROWSER_DEFAULT_COST_USD = 0.25
 HOSTED_BROWSER_DEFAULT_DAILY_COST_USD = 5.0
 HOSTED_BROWSER_DAILY_COST_CAP_ENV = "BFR_HOSTED_BROWSER_DAILY_COST_CAP_USD"
+# Hosted browsers share one budget. Other paid providers (read-web's
+# Parallel fallback) keep their own rows out of these session/daily totals.
+HOSTED_BROWSER_COST_POOL = frozenset({"browserbase", "browser-use-cloud"})
 
 _PROVIDER_CAPABILITIES: tuple[dict[str, Any], ...] = (
     {
@@ -242,6 +245,7 @@ def _reserve_hosted_cost(
         request_cap=request_cap,
         session_cap=request_cap,
         daily_cap=daily_cap,
+        pool=HOSTED_BROWSER_COST_POOL,
     )
 
 
