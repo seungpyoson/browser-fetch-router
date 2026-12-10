@@ -9,7 +9,7 @@ import tempfile
 import time
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 
 def home() -> Path:
@@ -64,12 +64,27 @@ def write_all(fd: int, data: bytes) -> None:
         view = view[n:]
 
 
-def _flock_exclusive(fd: int, deadline: float | None, *, timeout_code: str) -> None:
+class AppendLockTimeout(TimeoutError):
+    """`append_durable_line` did not get the file's flock before its
+    deadline; nothing was written. Its own type, so callers can tell a
+    lock held by another writer (retry later) from any other OSError
+    without reading the message."""
+
+    def __init__(self) -> None:
+        super().__init__("append_lock_timeout")
+
+
+def _flock_exclusive(
+    fd: int,
+    deadline: float | None,
+    *,
+    on_timeout: Callable[[], TimeoutError],
+) -> None:
     """Take an exclusive flock on `fd`.
 
     With `deadline` None, block until the lock is free. Otherwise retry
     a non-blocking flock until the `time.monotonic()` deadline and raise
-    `TimeoutError(timeout_code)` once it passes.
+    `on_timeout()` once it passes.
     """
     if deadline is None:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -83,7 +98,7 @@ def _flock_exclusive(fd: int, deadline: float | None, *, timeout_code: str) -> N
                 raise
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError(timeout_code) from None
+                raise on_timeout() from None
             time.sleep(min(0.01, remaining))
 
 
@@ -123,7 +138,11 @@ class SentinelLock:
                 deadline = time.monotonic() + max(0.0, self.timeout_seconds)
             else:
                 deadline = None
-            _flock_exclusive(self._fd, deadline, timeout_code="sentinel_lock_timeout")
+            _flock_exclusive(
+                self._fd,
+                deadline,
+                on_timeout=lambda: TimeoutError("sentinel_lock_timeout"),
+            )
         except BaseException:
             os.close(self._fd)
             self._fd = None
@@ -282,9 +301,9 @@ def append_durable_line(
 
     `lock_timeout_seconds` bounds the wait for the flock. None (the
     default) waits as long as it takes. With a bound, a writer that
-    cannot get the lock in time raises `TimeoutError` (an `OSError`)
-    and writes nothing; use it when the caller holds another lock that
-    other processes wait on.
+    cannot get the lock in time raises `AppendLockTimeout` (a
+    `TimeoutError`, so an `OSError`) and writes nothing; use it when the
+    caller holds another lock that other processes wait on.
 
     Class fix for r15-01. Replaces inlined `os.open + flock + write_all
     + close` blocks at audit.append_audit and cost.CostLedger._mirror —
@@ -317,7 +336,7 @@ def append_durable_line(
         # Back to blocking mode, so writes and fsync behave as they did
         # with a plain open.
         os.set_blocking(fd, True)
-        _flock_exclusive(fd, deadline, timeout_code="append_lock_timeout")
+        _flock_exclusive(fd, deadline, on_timeout=AppendLockTimeout)
         locked = True
         write_all(fd, line)
         # Durability: bytes must be on disk before we drop the lock.

@@ -132,9 +132,10 @@ The cost policy is enforced in the shared CLI before any paid request:
   more than about 2 seconds), the reservation is rolled back and no paid call
   is made: `tool_setup_failed / parallel_cost_controls_unavailable`.
   `error.reason` is `mirror_lock_timeout` or `ledger_busy` when another
-  writer held a lock (retry later), and `mirror_io_error` or
-  `ledger_unavailable` when local state needs repair, as for
-  interactive-browser's `hosted_cost_controls_unavailable`.
+  process held a lock, including the cost store's initialization lock
+  (retry later), and `mirror_io_error` or `ledger_unavailable` when local
+  state needs repair, as for interactive-browser's
+  `hosted_cost_controls_unavailable`.
 - A rate-limit refusal keeps the bucket's refill state, so after a clock
   correction the returned `retry_after_seconds` is accurate.
 - A cached Parallel result makes no new call and records nothing.

@@ -705,7 +705,7 @@ def test_limiter_storage_failure_is_static_and_skips_jina(monkeypatch, tmp_path)
 
     class BrokenBucket:
         def __init__(self, *_args, **_kwargs):
-            raise CostStoreUnavailable()
+            raise CostStoreUnavailable("ledger_unavailable")
 
     monkeypatch.setattr(module, "TokenBucket", BrokenBucket)
     monkeypatch.setattr(
@@ -2108,6 +2108,7 @@ def test_parallel_missing_key_spends_no_token_and_writes_no_row(
         ("bucket", "ledger_unavailable"),
         ("ledger", "ledger_unavailable"),
         ("ledger_locked", "ledger_busy"),
+        ("init_locked", "ledger_busy"),
         ("mirror", "mirror_io_error"),
         ("mirror_fifo", "mirror_io_error"),
         ("mirror_locked", "mirror_lock_timeout"),
@@ -2136,10 +2137,11 @@ def test_parallel_cost_controls_unavailable_blocks_call(
 
     class Broken:
         def __init__(self, *_args, **_kwargs):
-            raise CostStoreUnavailable()
+            raise CostStoreUnavailable("ledger_unavailable")
 
     holder = None
     db_holder = None
+    init_holder = None
     if broken == "bucket":
         monkeypatch.setattr(module, "TokenBucket", Broken)
     elif broken == "ledger":
@@ -2159,6 +2161,19 @@ def test_parallel_cost_controls_unavailable_blocks_call(
         db_holder = sqlite3.connect(state_dir() / "cost.db", isolation_level=None)
         db_holder.execute("BEGIN IMMEDIATE")
         monkeypatch.setattr(cost, "_connect", short_busy_connect)
+    elif broken == "init_locked":
+        # Another process holds the store's init lock past the deadline,
+        # shortened here from the 10 s default.
+        from browser_fetch_router.paths import SentinelLock
+
+        real_init = cost._initialize_cost_store
+        monkeypatch.setattr(
+            cost,
+            "_initialize_cost_store",
+            lambda path: real_init(path, timeout_seconds=0.05),
+        )
+        init_holder = SentinelLock(state_dir() / ".cost.db.init.lock")
+        init_holder.__enter__()
     elif broken == "mirror":
         # A directory where the audit mirror belongs makes the durable
         # append fail with a real OSError after the row is inserted.
@@ -2188,6 +2203,8 @@ def test_parallel_cost_controls_unavailable_blocks_call(
     finally:
         if holder is not None:
             os.close(holder)
+        if init_holder is not None:
+            init_holder.__exit__(None, None, None)
         if db_holder is not None:
             db_holder.execute("ROLLBACK")
             db_holder.close()

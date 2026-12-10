@@ -47,8 +47,8 @@ call is made: `tool_setup_failed / hosted_cost_controls_unavailable`.
 
 - `mirror_lock_timeout`: another writer held the `cost.jsonl` lock for more
   than about 2 seconds. Retry later.
-- `ledger_busy`: another writer held the `cost.db` write lock past its busy
-  timeout. Retry later.
+- `ledger_busy`: another process held the `cost.db` write lock, or the cost
+  store's initialization lock, past its timeout. Retry later.
 - `mirror_io_error`: `cost.jsonl` could not be written. Repair the state
   directory.
 - `ledger_unavailable`: `cost.db` could not be opened, read or written.

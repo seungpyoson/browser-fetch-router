@@ -476,7 +476,10 @@ def test_cost_store_initialization_uses_static_unavailable_error(
         db_path.mkdir()
 
     started = time.monotonic()
-    with pytest.raises(cost.CostStoreUnavailable, match=r"\Acost_store_unavailable\Z"):
+    with pytest.raises(
+        cost.CostStoreUnavailable,
+        match=r"\Acost_store_unavailable\Z",
+    ) as caught:
         cost.TokenBucket(
             db_path,
             "jina-reader-auth",
@@ -484,6 +487,7 @@ def test_cost_store_initialization_uses_static_unavailable_error(
             refill_seconds=60,
         )
     assert time.monotonic() - started < 10.5
+    assert caught.value.reason == "ledger_unavailable"
 
 
 def test_cost_store_initializer_fails_if_combined_stages_exceed_deadline(
@@ -538,8 +542,12 @@ def test_token_bucket_storage_failures_use_static_unavailable_error(
     )
     db_path.write_bytes(b"not a sqlite database")
 
-    with pytest.raises(cost.CostStoreUnavailable, match=r"\Acost_store_unavailable\Z"):
+    with pytest.raises(
+        cost.CostStoreUnavailable,
+        match=r"\Acost_store_unavailable\Z",
+    ) as caught:
         getattr(bucket, operation)(now=100.0)
+    assert caught.value.reason == "ledger_unavailable"
 
 
 @pytest.mark.parametrize("operation", ["consume", "retry_after_seconds"])
@@ -591,8 +599,12 @@ def test_token_bucket_rejects_invalid_logical_rows(
         refill_seconds=60,
     )
 
-    with pytest.raises(cost.CostStoreUnavailable, match=r"\Acost_store_unavailable\Z"):
+    with pytest.raises(
+        cost.CostStoreUnavailable,
+        match=r"\Acost_store_unavailable\Z",
+    ) as caught:
         getattr(bucket, operation)(now=100.0)
+    assert caught.value.reason == "ledger_unavailable"
 
 
 def test_jina_auth_bucket_shares_state_and_refills_continuously(tmp_path):
@@ -887,20 +899,28 @@ def test_cost_controls_failure_reason_names_each_cause(tmp_path):
         CostStoreUnavailable,
         cost_controls_failure_reason,
     )
+    from browser_fetch_router.paths import AppendLockTimeout
 
-    assert cost_controls_failure_reason(CostStoreUnavailable()) == "ledger_unavailable"
+    # CostStoreUnavailable carries its own reason.
+    assert (
+        cost_controls_failure_reason(CostStoreUnavailable("ledger_unavailable"))
+        == "ledger_unavailable"
+    )
+    assert cost_controls_failure_reason(CostStoreUnavailable("ledger_busy")) == "ledger_busy"
     assert cost_controls_failure_reason(_real_busy_error(tmp_path)) == "ledger_busy"
     # A sqlite error that is not BUSY or LOCKED needs repair, not a retry.
     assert (
         cost_controls_failure_reason(sqlite3.DatabaseError("file is not a database"))
         == "ledger_unavailable"
     )
+    assert cost_controls_failure_reason(AppendLockTimeout()) == "mirror_lock_timeout"
+    # Only the mirror lock's own exception type is a lock timeout; the
+    # message of any other OSError (which may hold a path) is not read,
+    # even when it matches.
     assert (
         cost_controls_failure_reason(TimeoutError("append_lock_timeout"))
-        == "mirror_lock_timeout"
+        == "mirror_io_error"
     )
-    # Only the mirror's own lock code is a lock timeout; the message of
-    # any other OSError (which may hold a path) is not read.
     assert cost_controls_failure_reason(TimeoutError("other")) == "mirror_io_error"
     assert (
         cost_controls_failure_reason(IsADirectoryError(21, "Is a directory", "/x/cost.jsonl"))
@@ -1298,3 +1318,68 @@ def test_cap_counts_are_exact_for_any_sqlite_sum(
     assert reserve(last_session) is False
     with closing(sqlite3.connect(db_path)) as conn:
         assert conn.execute("SELECT COUNT(*) FROM costs").fetchone() == (cap_rows,)
+
+
+# --- Lock contention is retryable, not a repair -------------------------------
+
+
+@pytest.mark.parametrize("held", ["init_lock", "database"])
+def test_contention_while_initializing_is_retryable(tmp_path, held):
+    """Finding: initialization folded lock timeouts into the repair reason
+    (ledger_unavailable). Another process holding the init sentinel or
+    cost.db past the deadline leaves a healthy store: retry later."""
+    from contextlib import ExitStack, closing
+
+    from browser_fetch_router import cost
+    from browser_fetch_router.paths import SentinelLock
+
+    db_path = tmp_path / "cost.db"
+    with ExitStack() as stack:
+        if held == "init_lock":
+            stack.enter_context(SentinelLock(db_path.with_name(f".{db_path.name}.init.lock")))
+        else:
+            # A rollback-journal writer holding an exclusive lock: switching
+            # the store to WAL needs that lock.
+            holder = stack.enter_context(
+                closing(sqlite3.connect(db_path, isolation_level=None))
+            )
+            holder.execute("BEGIN EXCLUSIVE")
+            stack.callback(holder.execute, "ROLLBACK")
+        started = time.monotonic()
+        with pytest.raises(cost.CostStoreUnavailable) as caught:
+            cost._initialize_cost_store(db_path, timeout_seconds=0.2)
+        assert time.monotonic() - started < 2.0
+
+    assert caught.value.reason == "ledger_busy"
+    assert cost.cost_controls_failure_reason(caught.value) == "ledger_busy"
+    # Once the lock is free the same store initializes.
+    cost._initialize_cost_store(db_path, timeout_seconds=2.0)
+
+
+@pytest.mark.parametrize("operation", ["consume", "retry_after_seconds"])
+def test_token_bucket_busy_store_is_retryable(tmp_path, monkeypatch, operation):
+    from contextlib import closing
+
+    from browser_fetch_router import cost
+
+    db_path = tmp_path / "cost.db"
+    bucket = cost.TokenBucket(db_path, "jina-reader-auth", capacity=20, refill_seconds=60)
+    real_connect = cost._connect
+
+    def short_busy_connect(path, *, timeout_seconds=0.05, deadline_monotonic=None):
+        return real_connect(
+            path,
+            timeout_seconds=timeout_seconds,
+            deadline_monotonic=deadline_monotonic,
+        )
+
+    monkeypatch.setattr(cost, "_connect", short_busy_connect)
+    with closing(sqlite3.connect(db_path, isolation_level=None)) as holder:
+        holder.execute("BEGIN IMMEDIATE")
+        try:
+            with pytest.raises(cost.CostStoreUnavailable) as caught:
+                getattr(bucket, operation)(now=100.0)
+        finally:
+            holder.execute("ROLLBACK")
+
+    assert caught.value.reason == "ledger_busy"

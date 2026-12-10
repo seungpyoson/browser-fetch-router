@@ -1032,6 +1032,7 @@ def test_cloud_failed_provider_result_still_enforces_reported_overrun(tmp_path, 
     [
         ("mirror_locked", "mirror_lock_timeout"),
         ("ledger_locked", "ledger_busy"),
+        ("init_locked", "ledger_busy"),
         ("mirror", "mirror_io_error"),
         ("mirror_fifo", "mirror_io_error"),
         ("ledger", "ledger_unavailable"),
@@ -1075,6 +1076,7 @@ def test_hosted_cost_controls_unavailable_blocks_dispatch(
     mirror = state_dir() / "cost.jsonl"
     holder = None
     db_holder = None
+    init_holder = None
     if broken == "ledger_locked":
         # Another writer holds the cost.db write lock past the busy timeout,
         # shortened here from the 10 s default for the reservation only.
@@ -1091,6 +1093,19 @@ def test_hosted_cost_controls_unavailable_blocks_dispatch(
         db_holder = sqlite3.connect(state_dir() / "cost.db", isolation_level=None)
         db_holder.execute("BEGIN IMMEDIATE")
         monkeypatch.setattr(cost, "_connect", short_busy_connect)
+    elif broken == "init_locked":
+        # Another process holds the store's init lock past the deadline,
+        # shortened here from the 10 s default.
+        from browser_fetch_router.paths import SentinelLock
+
+        real_init = cost._initialize_cost_store
+        monkeypatch.setattr(
+            cost,
+            "_initialize_cost_store",
+            lambda path: real_init(path, timeout_seconds=0.05),
+        )
+        init_holder = SentinelLock(state_dir() / ".cost.db.init.lock")
+        init_holder.__enter__()
     elif broken == "mirror_locked":
         # Another writer holds the cost.jsonl flock past the bounded wait.
         # flock conflicts between separate open file descriptions, so a
@@ -1111,7 +1126,7 @@ def test_hosted_cost_controls_unavailable_blocks_dispatch(
         os.mkfifo(mirror, 0o600)
     else:
         def unavailable(*_args, **_kwargs):
-            raise cost.CostStoreUnavailable()
+            raise cost.CostStoreUnavailable("ledger_unavailable")
 
         monkeypatch.setattr(interactive, "CostLedger", unavailable)
 
@@ -1126,6 +1141,8 @@ def test_hosted_cost_controls_unavailable_blocks_dispatch(
     finally:
         if holder is not None:
             os.close(holder)
+        if init_holder is not None:
+            init_holder.__exit__(None, None, None)
         if db_holder is not None:
             db_holder.execute("ROLLBACK")
             db_holder.close()
@@ -1144,4 +1161,5 @@ def test_hosted_cost_controls_unavailable_blocks_dispatch(
         with closing(sqlite3.connect(db_path)) as conn:
             assert conn.execute("SELECT COUNT(*) FROM costs").fetchone()[0] == 0
     else:
-        assert broken == "ledger"
+        # The store was never opened: replaced, or its init lock held.
+        assert broken in {"ledger", "init_locked"}

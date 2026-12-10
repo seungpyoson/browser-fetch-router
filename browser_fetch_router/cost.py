@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Iterator, Literal
 
 from browser_fetch_router.paths import (
+    AppendLockTimeout,
     SentinelLock,
     append_durable_line,
     ensure_private_dir,
@@ -76,11 +77,6 @@ _COST_SCHEMA_STATEMENTS = (
 )
 
 
-class CostStoreUnavailable(RuntimeError):
-    def __init__(self) -> None:
-        super().__init__("cost_store_unavailable")
-
-
 # Why a paid call's cost controls could not be checked. The first two are
 # transient (another writer holds a lock: retry later); the last two need
 # the local state repaired.
@@ -90,6 +86,24 @@ CostControlsFailureReason = Literal[
     "mirror_io_error",
     "ledger_unavailable",
 ]
+# The subset that describes cost.db itself.
+CostStoreFailureReason = Literal["ledger_busy", "ledger_unavailable"]
+
+
+class CostStoreUnavailable(RuntimeError):
+    """cost.db could not be opened, read or written. `reason` is required
+    and says whether a retry can help: "ledger_busy" when another process
+    held a lock (the init sentinel or the database) past the deadline,
+    "ledger_unavailable" when the store needs repair. The message stays
+    fixed and never holds a path."""
+
+    def __init__(self, reason: CostStoreFailureReason) -> None:
+        super().__init__("cost_store_unavailable")
+        self.reason: CostStoreFailureReason = reason
+
+
+def _sqlite_failure_reason(exc: sqlite3.Error) -> CostStoreFailureReason:
+    return "ledger_busy" if _is_retryable_sqlite_error(exc) else "ledger_unavailable"
 
 
 def cost_controls_failure_reason(exc: BaseException) -> CostControlsFailureReason:
@@ -97,16 +111,19 @@ def cost_controls_failure_reason(exc: BaseException) -> CostControlsFailureReaso
 
     Takes what `CostLedger` / `TokenBucket` construction and
     `CostLedger.reserve` / `reserve_metered` raise when the store is
-    unusable: `CostStoreUnavailable`, `sqlite3.Error` or `OSError`.
-    Construction wraps its own OS errors in `CostStoreUnavailable`, so an
-    `OSError` here comes from the `cost.jsonl` mirror. Any other exception
-    has no reason and raises TypeError. Only the exception type and code are
-    read; its message, which may hold paths, is not."""
+    unusable: `CostStoreUnavailable` (which carries its reason),
+    `sqlite3.Error` or `OSError`. Construction wraps its own errors in
+    `CostStoreUnavailable`, so an `OSError` here comes from the
+    `cost.jsonl` mirror: `AppendLockTimeout` when another writer held its
+    lock, any other OSError when it could not be written. Any other
+    exception has no reason and raises TypeError. Only the exception type,
+    its `reason` and the sqlite error code are read; the message, which
+    may hold paths, is not."""
     if isinstance(exc, CostStoreUnavailable):
-        return "ledger_unavailable"
+        return exc.reason
     if isinstance(exc, sqlite3.Error):
-        return "ledger_busy" if _is_retryable_sqlite_error(exc) else "ledger_unavailable"
-    if isinstance(exc, TimeoutError) and exc.args == ("append_lock_timeout",):
+        return _sqlite_failure_reason(exc)
+    if isinstance(exc, AppendLockTimeout):
         return "mirror_lock_timeout"
     if isinstance(exc, OSError):
         return "mirror_io_error"
@@ -134,14 +151,14 @@ def _validated_bucket_state(
         tokens = float(row[0])
         updated_at = float(row[1])
     except (TypeError, ValueError, OverflowError):
-        raise CostStoreUnavailable() from None
+        raise CostStoreUnavailable("ledger_unavailable") from None
     if (
         not math.isfinite(tokens)
         or not math.isfinite(updated_at)
         or tokens < 0.0
         or tokens > capacity
     ):
-        raise CostStoreUnavailable()
+        raise CostStoreUnavailable("ledger_unavailable")
     return tokens, updated_at
 
 
@@ -179,7 +196,7 @@ def _spent_usd(
             or not math.isfinite(value)
             or value < 0
         ):
-            raise CostStoreUnavailable()
+            raise CostStoreUnavailable("ledger_unavailable")
         total += _exact_usd(value)
     return total
 
@@ -303,8 +320,15 @@ def _initialize_cost_store(
                         time.sleep(min(0.05, remaining))
                         continue
                     raise
-    except (OSError, sqlite3.Error, TimeoutError):
-        raise CostStoreUnavailable() from None
+    except TimeoutError:
+        # The deadline passed while another process held the init
+        # sentinel or cost.db (TimeoutError is an OSError, so this comes
+        # first): the store is healthy, retry later.
+        raise CostStoreUnavailable("ledger_busy") from None
+    except sqlite3.Error as exc:
+        raise CostStoreUnavailable(_sqlite_failure_reason(exc)) from None
+    except OSError:
+        raise CostStoreUnavailable("ledger_unavailable") from None
 
 
 class CostLedger:
@@ -639,7 +663,7 @@ class CostLedger:
         # the cost.jsonl flock; never the reverse. `_reserve` mirrors while
         # it holds the cost.db write lock, so it passes
         # MIRROR_LOCK_TIMEOUT_SECONDS: a stuck cost.jsonl writer then fails
-        # that reservation (TimeoutError, rolled back) instead of holding
+        # that reservation (AppendLockTimeout, rolled back) instead of holding
         # every other cost.db writer behind it. The open itself never
         # blocks: `append_durable_line` refuses a FIFO or any other
         # non-regular file at once (OSError, rolled back). `release`,
@@ -692,8 +716,10 @@ class TokenBucket:
                 # callers see the new floor.
                 conn.execute("COMMIT")
                 return taken
-        except (OSError, sqlite3.Error):
-            raise CostStoreUnavailable() from None
+        except sqlite3.Error as exc:
+            raise CostStoreUnavailable(_sqlite_failure_reason(exc)) from None
+        except OSError:
+            raise CostStoreUnavailable("ledger_unavailable") from None
 
     def retry_after_seconds(self, *, now: float | None = None) -> float:
         try:
@@ -711,8 +737,10 @@ class TokenBucket:
                 # bucket operation after the correction.
                 self._store(conn, tokens, effective_now)
                 conn.execute("COMMIT")
-        except (OSError, sqlite3.Error):
-            raise CostStoreUnavailable() from None
+        except sqlite3.Error as exc:
+            raise CostStoreUnavailable(_sqlite_failure_reason(exc)) from None
+        except OSError:
+            raise CostStoreUnavailable("ledger_unavailable") from None
         return self._retry_after(tokens, effective_now, clock)
 
     def _take_in_transaction(
