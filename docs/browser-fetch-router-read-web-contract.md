@@ -107,7 +107,14 @@ not appear in docs, adapters, tests, logs, or issues.
 
 The cost policy is enforced in the shared CLI before any paid request:
 
-- `PARALLEL_API_KEY` is checked first. A missing or malformed key returns
+- The caller's session id is checked first: `BFR_SESSION_ID` must be set,
+  one id per task, reused for every call in that task. When it is unset the
+  CLI would generate an id for its own process, which would give every call
+  a fresh session cap, so the paid call is refused instead with
+  `usage_error / parallel_session_id_missing` (`error.env` is
+  `BFR_SESSION_ID`, exit code 64) without touching the key, the rate limit
+  or the ledger. Free routes do not need it.
+- `PARALLEL_API_KEY` is checked next. A missing or malformed key returns
   `quota_or_key_missing / parallel_key_missing` without touching the rate
   limit or the ledger.
 - A rate limit shared by every process on the machine (the `parallel` token

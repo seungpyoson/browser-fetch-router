@@ -26,10 +26,18 @@ def _isolate_user_state(tmp_path_factory, monkeypatch):
     removed so no test can make a real paid call; a test that needs a key
     sets a fake one itself. Agent home overrides are removed so installs
     resolve under the per-test HOME. Tests that set HOME themselves still
-    override this one."""
+    override this one.
+
+    BFR_SESSION_ID starts unset in every test. A CLI call without it writes
+    a generated id into os.environ, and paid paths refuse generated ids, so
+    a leaked one would make results depend on test order. setenv records
+    the caller's value for undo before delenv removes it, so teardown
+    restores it even after such a write. Tests that need an id set one."""
     monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
     for name in (*KNOWN_PROVIDER_KEYS, *AGENT_HOME_VARS):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("BFR_SESSION_ID", "isolated")
+    monkeypatch.delenv("BFR_SESSION_ID")
 
 
 @pytest.fixture

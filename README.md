@@ -24,7 +24,12 @@ The package exposes these entry points:
 Each agent invocation should set:
 
 - `BFR_AGENT=<agent-name>`
-- `BFR_SESSION_ID=<uuid-or-ulid>`
+- `BFR_SESSION_ID=<uuid-or-ulid>`, one per task, reused for every call in it
+
+Paid routes (the `read-web --allow-paid` Parallel fallback and hosted
+`interactive-browser` providers) cap spend per session, so they refuse to run
+without `BFR_SESSION_ID` (`usage_error`, exit code 64). Other routes generate
+an id for the process when it is unset.
 
 Then call the shared CLI:
 

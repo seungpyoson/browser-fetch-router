@@ -12,7 +12,7 @@ Thin adapter for `browser-fetch-router read-web`. All provider routing, cache, c
 - `BFR_AGENT=<agent-name>` (e.g. `claude`, `codex`, `gemini`, `kimi`, `opencode`, `pi`)
 - `BFR_SESSION_ID=<uuid-or-ulid>`
 
-Generate `BFR_SESSION_ID` once per task and reuse it for every CLI call within that task so cost caps, rate limits, and circuit breakers scope correctly.
+Generate `BFR_SESSION_ID` once per task and reuse it for every CLI call within that task so cost caps, rate limits, and circuit breakers scope correctly. The paid Parallel fallback (`--allow-paid`) refuses to run without it: `usage_error` (`parallel_session_id_missing`, exit `64`).
 
 ## Command
 

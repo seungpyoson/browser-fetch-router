@@ -17,7 +17,7 @@ from browser_fetch_router.cost import (
 from browser_fetch_router.env_allowlist import provider_env
 from browser_fetch_router.paths import state_dir
 from browser_fetch_router.schema import envelope
-from browser_fetch_router.session import current_session_id
+from browser_fetch_router.session import current_session_id, is_caller_session_id
 
 HOSTED_BROWSER_DEFAULT_COST_USD = 0.25
 HOSTED_BROWSER_DEFAULT_DAILY_COST_USD = 5.0
@@ -341,6 +341,28 @@ def _hosted_cost_controls_unavailable(
     )
 
 
+def _hosted_session_id_or_error() -> str | dict[str, Any]:
+    """The caller's BFR_SESSION_ID, or the usage-error envelope that stops
+    the hosted call before the ledger is touched. Hosted spend is capped
+    per session, so an id generated for this process (one per CLI call)
+    is refused like a missing one."""
+    session_id = current_session_id(optional=True)
+    if session_id is not None and is_caller_session_id(session_id):
+        return session_id
+    return envelope(
+        command="interactive-browser",
+        status="usage_error",
+        error={
+            "code": "hosted_session_id_missing",
+            "message": (
+                "Hosted-browser spend is capped per session: set BFR_SESSION_ID "
+                "to one id per task and reuse it for every call in that task"
+            ),
+            "env": "BFR_SESSION_ID",
+        },
+    )
+
+
 def _reserve_hosted_or_error(
     *,
     provider: str,
@@ -477,7 +499,9 @@ def _run_browserbase(
     cost_cap, daily_cap, limit_error = _hosted_limits(max_cost_usd)
     if limit_error:
         return limit_error
-    session_id = current_session_id()
+    session_id = _hosted_session_id_or_error()
+    if isinstance(session_id, dict):
+        return session_id
     reserved = _reserve_hosted_or_error(
         provider="browserbase",
         session_id=session_id,
@@ -541,7 +565,9 @@ def _run_cloud(
     cost_cap, daily_cap, limit_error = _hosted_limits(max_cost_usd)
     if limit_error:
         return limit_error
-    session_id = current_session_id()
+    session_id = _hosted_session_id_or_error()
+    if isinstance(session_id, dict):
+        return session_id
     reserved = _reserve_hosted_or_error(
         provider="browser-use-cloud",
         session_id=session_id,

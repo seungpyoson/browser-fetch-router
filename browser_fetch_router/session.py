@@ -3,6 +3,12 @@ from __future__ import annotations
 import os
 import uuid
 
+# Ids `current_session_id` generated in this process because BFR_SESSION_ID
+# was unset. Each one names a single process, not the caller's task, so a
+# per-session cost cap keyed on it would reset on every CLI call.
+# `is_caller_session_id` refuses them.
+_GENERATED_SESSION_IDS: set[str] = set()
+
 
 def current_session_id(*, optional: bool = False) -> str | None:
     """Return the current session ID, validating against the grammar.
@@ -47,8 +53,21 @@ def current_session_id(*, optional: bool = False) -> str | None:
     # changed the prefix to something with a colon). Validate so
     # the bug surfaces here rather than at the next consumer.
     validate_session_id(generated)
+    _GENERATED_SESSION_IDS.add(generated)
     os.environ["BFR_SESSION_ID"] = generated
     return generated
+
+
+def is_caller_session_id(session_id: str | None) -> bool:
+    """True when `session_id` was provided by the caller (BFR_SESSION_ID,
+    or an argument from a library caller), and False when it is missing
+    or `current_session_id` generated it in this process.
+
+    Paid paths cap spend per session, so they accept only a caller's id:
+    a generated id would give every CLI process a fresh session budget.
+    They refuse a missing or generated id with a usage error naming
+    BFR_SESSION_ID instead of substituting one."""
+    return bool(session_id) and session_id not in _GENERATED_SESSION_IDS
 
 
 def invoking_agent() -> str | None:

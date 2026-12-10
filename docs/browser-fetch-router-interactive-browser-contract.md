@@ -28,6 +28,13 @@ browser-fetch-router interactive-browser \
   --json
 ```
 
+Hosted providers (`browserbase`, `cloud`) require the caller's
+`BFR_SESSION_ID`, one id per task, reused for every call in that task. When it
+is unset the CLI would generate an id for its own process, which would give
+every call a fresh session cap, so the hosted call is refused instead with
+`usage_error / hosted_session_id_missing` (`error.env` is `BFR_SESSION_ID`,
+exit code 64) before the cost ledger is touched.
+
 The CLI applies `--max-cost-usd` as the per-call and per-session cap. Daily
 hosted-browser spend is capped separately by
 `BFR_HOSTED_BROWSER_DAILY_COST_CAP_USD`, defaulting to `5.0`, so one successful

@@ -1163,3 +1163,90 @@ def test_hosted_cost_controls_unavailable_blocks_dispatch(
     else:
         # The store was never opened: replaced, or its init lock held.
         assert broken in {"ledger", "init_locked"}
+
+
+def _install_fake_hosted_providers(monkeypatch, calls):
+    from browser_fetch_router.providers import browser_use_cloud
+
+    def fake_run_task(**kwargs):
+        calls.append(kwargs)
+        return {"status": "ok", "provider": "fake", "evidence": {}}
+
+    monkeypatch.setenv("BROWSERBASE_API_KEY", "bb_secret")
+    monkeypatch.setenv("BROWSER_USE_API_KEY", "bu_secret")
+    monkeypatch.setitem(
+        sys.modules,
+        "browser_fetch_router.providers.browserbase_stagehand",
+        types.SimpleNamespace(run_task=fake_run_task),
+    )
+    monkeypatch.setattr(browser_use_cloud, "run_task", fake_run_task)
+
+
+@pytest.mark.parametrize("session", ["unset", "generated"])
+@pytest.mark.parametrize("provider", ["browserbase", "cloud"])
+def test_hosted_browser_requires_callers_session_id(
+    tmp_path, monkeypatch, provider, session
+):
+    """Hosted spend is capped per session. Without the caller's
+    BFR_SESSION_ID (unset, or an id generated earlier in this process,
+    which names one CLI call) the hosted call is refused with a usage error
+    naming BFR_SESSION_ID before the ledger is touched."""
+    import os
+
+    from browser_fetch_router import interactive
+    from browser_fetch_router.paths import state_dir
+    from browser_fetch_router.session import current_session_id
+
+    calls = []
+    monkeypatch.setenv("HOME", str(tmp_path))
+    _install_fake_hosted_providers(monkeypatch, calls)
+    if session == "generated":
+        generated = current_session_id()
+        assert os.environ["BFR_SESSION_ID"] == generated
+
+    result = interactive.run_interactive_browser(
+        "Open https://example.com and report the page title",
+        provider=provider,
+        allow_hosted_browser=True,
+        max_steps=3,
+        max_duration_sec=30,
+        max_cost_usd=0.25,
+    )
+
+    assert result["status"] == "usage_error"
+    assert result["error"]["code"] == "hosted_session_id_missing"
+    assert result["error"]["env"] == "BFR_SESSION_ID"
+    assert calls == []
+    assert not (state_dir() / "cost.db").exists()
+    assert not (state_dir() / "cost.jsonl").exists()
+
+
+def test_cli_hosted_browser_without_session_id_is_usage_error(
+    tmp_path, monkeypatch, capsys
+):
+    import json
+
+    from browser_fetch_router import cli
+    from browser_fetch_router.paths import state_dir
+    from browser_fetch_router.status import STATUS_EXIT_CODES
+
+    calls = []
+    monkeypatch.setenv("HOME", str(tmp_path))
+    _install_fake_hosted_providers(monkeypatch, calls)
+
+    rc = cli.main([
+        "interactive-browser",
+        "Open https://example.com and report the page title",
+        "--provider", "browserbase",
+        "--allow-hosted-browser",
+        "--max-cost-usd", "0.25",
+        "--json",
+    ])
+
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == STATUS_EXIT_CODES["usage_error"]
+    assert payload["status"] == "usage_error"
+    assert payload["error"]["code"] == "hosted_session_id_missing"
+    assert payload["error"]["env"] == "BFR_SESSION_ID"
+    assert calls == []
+    assert not (state_dir() / "cost.db").exists()

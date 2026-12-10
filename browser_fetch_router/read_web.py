@@ -27,6 +27,7 @@ from browser_fetch_router.providers import jina as _jina
 from browser_fetch_router.providers import parallel as _parallel
 from browser_fetch_router.providers import reddit as _reddit
 from browser_fetch_router.schema import envelope
+from browser_fetch_router.session import is_caller_session_id
 from browser_fetch_router.url_safety import normalize_and_validate_url
 
 X_HOSTS = {"x.com", "twitter.com", "www.x.com", "www.twitter.com", "mobile.twitter.com", "m.twitter.com"}
@@ -458,15 +459,21 @@ def _capped_parallel_fetch(
 ) -> dict[str, Any]:
     """Make one paid Parallel call only after the shared rate bucket and the
     cost ledger both allow it. Fails closed: if either control cannot be
-    checked, no paid call is made. The key is checked first, and the token
-    and ledger row are taken in one transaction, so a refused attempt
-    spends neither."""
+    checked, no paid call is made. The caller's session id is required
+    and checked first, then the key; the token and ledger row are taken in
+    one transaction, so a refused attempt spends neither."""
     session_id = ctx.get("session_id")
-    if not session_id:
+    if not is_caller_session_id(session_id):
+        # Missing, or generated for this process because BFR_SESSION_ID is
+        # unset: the per-session cap would start over on every CLI call.
         return _parallel_local_result(
             "usage_error",
             code="parallel_session_id_missing",
-            message="A session id is required to account Parallel spend",
+            message=(
+                "Parallel spend is capped per session: set BFR_SESSION_ID to "
+                "one id per task and reuse it for every call in that task"
+            ),
+            env="BFR_SESSION_ID",
         )
     api_key = _parallel.require_key()
     if api_key is None:

@@ -2234,5 +2234,94 @@ def test_parallel_fallback_requires_session_id(monkeypatch, tmp_path):
 
     assert result["status"] == "usage_error"
     assert result["error"]["code"] == "parallel_session_id_missing"
+    assert result["error"]["env"] == "BFR_SESSION_ID"
     assert _cost_rows() == []
     assert _parallel_bucket_row() == (10.0, FROZEN_NOW)
+
+
+def test_parallel_fallback_refuses_generated_session_id(monkeypatch, tmp_path):
+    """An id `current_session_id` generated because BFR_SESSION_ID is unset
+    names one process, so it is refused like a missing one."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PARALLEL_API_KEY", "test-parallel-key")
+    from browser_fetch_router import read_web as module
+    from browser_fetch_router.session import current_session_id
+
+    _freeze_cost_clock(monkeypatch)
+    _seed_parallel_bucket(10.0)
+    monkeypatch.setattr(module, "fetch_jina", _jina_insufficient)
+    monkeypatch.setattr(module, "fetch_parallel", _forbidden_parallel)
+
+    result = module.read_web(
+        "https://example.com/generated-session",
+        allow_paid=True,
+        no_cache=True,
+        session_id=current_session_id(),
+    )
+
+    assert result["status"] == "usage_error"
+    assert result["error"]["code"] == "parallel_session_id_missing"
+    assert result["error"]["env"] == "BFR_SESSION_ID"
+    assert _cost_rows() == []
+    assert _parallel_bucket_row() == (10.0, FROZEN_NOW)
+
+
+def test_cli_parallel_fallback_without_session_id_is_usage_error(
+    monkeypatch, tmp_path, capsys
+):
+    """BFR_SESSION_ID unset: the CLI would generate an id per process, giving
+    every call a fresh session cap. The paid call is refused with the
+    usage_error exit code before the bucket or the ledger is touched."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PARALLEL_API_KEY", "test-parallel-key")
+    from browser_fetch_router import cli
+    from browser_fetch_router import read_web as module
+    from browser_fetch_router.status import STATUS_EXIT_CODES
+
+    _freeze_cost_clock(monkeypatch)
+    _seed_parallel_bucket(10.0)
+    monkeypatch.setattr(module, "fetch_jina", _jina_insufficient)
+    monkeypatch.setattr(module, "fetch_parallel", _forbidden_parallel)
+
+    rc = cli.main([
+        "read-web", "https://example.com/cli-no-session", "--allow-paid", "--json", "--no-cache",
+    ])
+
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == STATUS_EXIT_CODES["usage_error"]
+    assert payload["status"] == "usage_error"
+    assert payload["error"]["code"] == "parallel_session_id_missing"
+    assert payload["error"]["env"] == "BFR_SESSION_ID"
+    assert _cost_rows() == []
+    assert _parallel_bucket_row() == (10.0, FROZEN_NOW)
+
+
+def test_cli_parallel_fallback_charges_the_callers_session_id(
+    monkeypatch, tmp_path, capsys
+):
+    """With BFR_SESSION_ID set, the CLI's paid call goes ahead and is
+    charged to that session."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PARALLEL_API_KEY", "test-parallel-key")
+    monkeypatch.setenv("BFR_SESSION_ID", "bfr-cli-caller")
+    from browser_fetch_router import cli
+    from browser_fetch_router import read_web as module
+
+    _freeze_cost_clock(monkeypatch)
+    calls = []
+
+    def recording_parallel(*args, **kwargs):
+        calls.append(args)
+        return _parallel_ok()
+
+    monkeypatch.setattr(module, "fetch_jina", _jina_insufficient)
+    monkeypatch.setattr(module, "fetch_parallel", recording_parallel)
+
+    cli.main([
+        "read-web", "https://example.com/cli-session", "--allow-paid", "--json", "--no-cache",
+    ])
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["provider"] == "parallel"
+    assert len(calls) == 1
+    assert _cost_rows() == [("bfr-cli-caller", "parallel", 0.001)]
