@@ -44,9 +44,6 @@ PARALLEL_DAILY_COST_CAP_USD = 0.50
 # Parallel has its own budget: hosted-browser spend does not count toward
 # it, and Parallel never locks a session out of hosted browsers.
 PARALLEL_COST_POOL = frozenset({"parallel"})
-# Results that prove no request reached Parallel; only these give the
-# reservation back.
-PARALLEL_NOT_SENT_ERROR_CODES = frozenset({"parallel_key_missing"})
 
 # Module-level fetch functions so tests can monkeypatch them.
 fetch_fxtwitter = _fxtwitter.fetch
@@ -460,7 +457,9 @@ def _capped_parallel_fetch(
 ) -> dict[str, Any]:
     """Make one paid Parallel call only after the shared rate bucket and the
     cost ledger both allow it. Fails closed: if either control cannot be
-    checked, no paid call is made."""
+    checked, no paid call is made. The key is checked first, and the token
+    and ledger row are taken in one transaction, so a refused attempt
+    spends neither."""
     session_id = ctx.get("session_id")
     if not session_id:
         return _parallel_local_result(
@@ -468,26 +467,22 @@ def _capped_parallel_fetch(
             code="parallel_session_id_missing",
             message="A session id is required to account Parallel spend",
         )
+    if _parallel.require_key() is None:
+        return _parallel.key_missing_result(url)
     bucket_config = PROVIDER_BUCKETS["parallel"]
+    cost_db = state_dir() / "cost.db"
     try:
         bucket = TokenBucket(
-            state_dir() / "cost.db",
+            cost_db,
             "parallel",
             capacity=int(bucket_config["capacity"]),
             refill_seconds=float(bucket_config["refill_seconds"]),
         )
-        if not bucket.consume():
-            return _parallel_local_result(
-                "rate_limited",
-                code="parallel_local_rate_limited",
-                message="Parallel Extract is locally rate limited; no paid call was made",
-                retry_after_seconds=bucket.retry_after_seconds(),
-            )
-        ledger = CostLedger(state_dir() / "cost.db")
-        reservation = ledger.reserve(
+        reservation = CostLedger(cost_db).reserve_metered(
             session_id,
             "parallel",
             PARALLEL_EXTRACT_COST_USD,
+            bucket=bucket,
             request_cap=PARALLEL_EXTRACT_COST_USD,
             session_cap=PARALLEL_SESSION_COST_CAP_USD,
             daily_cap=PARALLEL_DAILY_COST_CAP_USD,
@@ -500,7 +495,14 @@ def _capped_parallel_fetch(
             code="parallel_cost_controls_unavailable",
             message="Parallel rate limiter or cost ledger is unavailable; no paid call was made",
         )
-    if not reservation:
+    if reservation.status == "rate_limited":
+        return _parallel_local_result(
+            "rate_limited",
+            code="parallel_local_rate_limited",
+            message="Parallel Extract is locally rate limited; no paid call was made",
+            retry_after_seconds=reservation.retry_after_seconds,
+        )
+    if reservation.status != "reserved":
         return _parallel_local_result(
             "cost_cap_exceeded",
             code="parallel_cost_cap_exceeded",
@@ -510,22 +512,8 @@ def _capped_parallel_fetch(
         )
     # Every dispatched call keeps its ledger row, including failures and
     # exceptions: whether Parallel bills a failed request is not known, so
-    # the ledger records the attempt. Only a result that proves no request
-    # was sent gives the reservation back.
-    result = fetch_parallel(url, ctx, http_client=http_client)
-    if (result.get("error") or {}).get("code") in PARALLEL_NOT_SENT_ERROR_CODES:
-        _release_parallel_reservation(ledger, reservation)
-    return result
-
-
-def _release_parallel_reservation(ledger: CostLedger, reservation: str | bool) -> None:
-    try:
-        ledger.release(reservation)
-    except (sqlite3.Error, OSError) as exc:
-        sys.stderr.write(
-            "[bfr] warning: parallel_reservation_release_failed: "
-            f"{type(exc).__name__}: {exc}\n"
-        )
+    # the ledger records the attempt.
+    return fetch_parallel(url, ctx, http_client=http_client)
 
 
 def _parallel_local_result(

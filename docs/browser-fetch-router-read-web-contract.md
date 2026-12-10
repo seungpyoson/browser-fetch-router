@@ -107,10 +107,15 @@ not appear in docs, adapters, tests, logs, or issues.
 
 The cost policy is enforced in the shared CLI before any paid request:
 
-- A rate limit of 10 Parallel calls per 60 seconds, shared by every process on
-  the machine (the `parallel` token bucket in the cost store). An empty bucket
-  returns `rate_limited / parallel_local_rate_limited` with
-  `retry_after_seconds`.
+- `PARALLEL_API_KEY` is checked first. A missing or malformed key returns
+  `quota_or_key_missing / parallel_key_missing` without touching the rate
+  limit or the ledger.
+- A rate limit shared by every process on the machine (the `parallel` token
+  bucket in the cost store). The bucket holds 10 tokens and refills
+  continuously at one token every 6 seconds, so a full bucket allows a burst
+  of 10 calls and then one call every 6 seconds: up to about 20 calls in the
+  first minute, then about 10 per minute. An empty bucket returns
+  `rate_limited / parallel_local_rate_limited` with `retry_after_seconds`.
 - Each call is recorded in the cost ledger at $0.001 (one URL at Parallel's
   listed $1 per 1,000 URLs) against the caller's session id. Caps: $0.05 per
   session (about 50 calls) and $0.50 per UTC day across sessions. A refused
@@ -118,11 +123,13 @@ The cost policy is enforced in the shared CLI before any paid request:
 - Parallel's ledger rows form their own budget: hosted-browser spend does not
   count toward them, and reaching the Parallel cap does not lock the session
   out of hosted browsers.
+- The rate token and the ledger row are taken in one transaction, caps first.
+  An attempt refused by either control spends no token and writes no row.
 - A dispatched call keeps its ledger row even when it fails, because whether a
-  failed request is billed is unknown. Only `parallel_key_missing`, where no
-  request is sent, gives the reservation back.
-- If the rate limiter or ledger cannot be read, no paid call is made:
-  `tool_setup_failed / parallel_cost_controls_unavailable`.
+  failed request is billed is unknown.
+- If the rate limiter or ledger cannot be read, or the `cost.jsonl` audit
+  mirror cannot be written, the reservation is rolled back and no paid call is
+  made: `tool_setup_failed / parallel_cost_controls_unavailable`.
 - A cached Parallel result makes no new call and records nothing.
 
 The Parallel call uses the current Extract API contract:

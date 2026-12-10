@@ -29,6 +29,14 @@ def require_key() -> str | None:
     return provider_credential("PARALLEL_API_KEY")
 
 
+def key_missing_result(url: str) -> dict[str, Any]:
+    return _result(
+        "quota_or_key_missing",
+        url=url,
+        error={"code": "parallel_key_missing"},
+    )
+
+
 def fetch(
     url: str,
     ctx: dict[str, Any],
@@ -51,11 +59,7 @@ def fetch(
         )
     api_key = require_key()
     if not api_key:
-        return _result(
-            "quota_or_key_missing",
-            url=url,
-            error={"code": "parallel_key_missing"},
-        )
+        return key_missing_result(url)
     client = http_client or ctx.get("http_client") or SafeHttpClient(
         timeout=PARALLEL_TIMEOUT_SECONDS
     )

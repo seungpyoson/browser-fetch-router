@@ -841,7 +841,11 @@ def test_r7_disprove_cost_toctou_paid_disabled_recheck_in_place():
 
     from browser_fetch_router.cost import CostLedger
 
-    src = inspect.getsource(CostLedger.reserve)
+    # `reserve` and `reserve_metered` both delegate to `_reserve`, which
+    # holds the transaction.
+    assert "self._reserve(" in inspect.getsource(CostLedger.reserve)
+    assert "self._reserve(" in inspect.getsource(CostLedger.reserve_metered)
+    src = inspect.getsource(CostLedger._reserve)
     assert "FROM paid_disabled_sessions WHERE session_id" in src
     assert "BEGIN IMMEDIATE" in src
     # The recheck must occur AFTER BEGIN IMMEDIATE.
@@ -1229,6 +1233,8 @@ def test_r6_g05_paid_fallback_cached_in_shared_namespace_with_parallel_ttl(
     # what we have to swap — patching paths.cache_dir would still leave
     # read_web pointing at the user's real cache directory.
     monkeypatch.setattr(read_web, "cache_dir", lambda: tmp_path / "cache")
+    monkeypatch.setattr(read_web, "state_dir", lambda: tmp_path / "state")
+    monkeypatch.setenv("PARALLEL_API_KEY", "test-parallel-key")
 
     monkeypatch.setattr(
         read_web,

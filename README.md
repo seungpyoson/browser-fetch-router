@@ -49,9 +49,9 @@ authentication. An adapter must not read or embed the credential. Credential
 retrieval, validation, request construction, caching, and rate limiting stay in
 the shared CLI.
 
-Even with `--allow-paid`, the CLI makes at most 10 Parallel calls per minute
-per machine and records each call in the cost ledger, capped at $0.05 per
-session and $0.50 per day. See
+Even with `--allow-paid`, Parallel calls are rate limited per machine: a burst
+of up to 10, then one more every 6 seconds. Each call is recorded in the cost
+ledger, capped at $0.05 per session and $0.50 per day. See
 [the read-web contract](docs/browser-fetch-router-read-web-contract.md#paid-fallback).
 
 `browser-fetch-router doctor --json` reports only the local state

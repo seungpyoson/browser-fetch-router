@@ -680,3 +680,127 @@ def test_jina_auth_bucket_clamps_backward_and_forward_clock_changes(tmp_path):
     corrected_retry = bucket.retry_after_seconds(now=103.0)
     assert corrected_retry == pytest.approx(63.0)
     assert bucket.consume(now=103.0 + corrected_retry)
+
+
+# --- reserve_metered: rate token and ledger row in one transaction ----------
+
+
+def _metered_store(tmp_path, *, capacity=10):
+    from browser_fetch_router.cost import TokenBucket
+
+    db_path = tmp_path / "cost.db"
+    ledger = CostLedger(db_path)
+    bucket = TokenBucket(db_path, "parallel", capacity=capacity, refill_seconds=60)
+    return db_path, ledger, bucket
+
+
+def _rows(db_path):
+    from contextlib import closing
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        costs = conn.execute(
+            "SELECT session_id, provider, estimated_cost_usd FROM costs"
+        ).fetchall()
+        bucket = conn.execute(
+            "SELECT tokens, updated_at FROM token_buckets WHERE provider = 'parallel'"
+        ).fetchone()
+    return costs, bucket
+
+
+def _reserve_metered(ledger, bucket, session_id="s1", **overrides):
+    kwargs = {
+        "bucket": bucket,
+        "request_cap": 0.001,
+        "session_cap": 0.05,
+        "daily_cap": 0.50,
+        "pool": frozenset({"parallel"}),
+        "session_lockout": False,
+        "now": 100.0,
+    }
+    kwargs.update(overrides)
+    return ledger.reserve_metered(session_id, "parallel", 0.001, **kwargs)
+
+
+def test_reserve_metered_takes_token_and_writes_row(tmp_path):
+    db_path, ledger, bucket = _metered_store(tmp_path)
+
+    outcome = _reserve_metered(ledger, bucket)
+
+    assert outcome.status == "reserved"
+    assert isinstance(outcome.audit_id, str) and outcome.audit_id
+    assert outcome.retry_after_seconds is None
+    assert _rows(db_path) == ([("s1", "parallel", 0.001)], (9.0, 100.0))
+
+
+def test_reserve_metered_rate_limited_writes_no_row(tmp_path):
+    db_path, ledger, bucket = _metered_store(tmp_path, capacity=1)
+    assert _reserve_metered(ledger, bucket).status == "reserved"
+
+    outcome = _reserve_metered(ledger, bucket)
+
+    assert outcome.status == "rate_limited"
+    assert outcome.audit_id is None
+    # One token short at 1 token per 60 seconds.
+    assert outcome.retry_after_seconds == 60.0
+    assert _rows(db_path) == ([("s1", "parallel", 0.001)], (0.0, 100.0))
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"session_cap": 0.0},
+        {"session_cap": 0.0, "session_lockout": True},
+        {"daily_cap": 0.0},
+        {"request_cap": 0.0},
+    ],
+    ids=["session-cap", "session-cap-lockout", "daily-cap", "request-cap"],
+)
+def test_reserve_metered_cap_refusal_spends_no_token(tmp_path, overrides):
+    db_path, ledger, bucket = _metered_store(tmp_path)
+    assert bucket.consume(now=100.0)
+    assert _rows(db_path) == ([], (9.0, 100.0))
+
+    outcome = _reserve_metered(ledger, bucket, **overrides)
+
+    assert outcome.status == "cost_cap_exceeded"
+    assert outcome.audit_id is None
+    assert _rows(db_path) == ([], (9.0, 100.0))
+
+
+def test_reserve_metered_rejects_bucket_in_another_store(tmp_path):
+    from browser_fetch_router.cost import TokenBucket
+
+    ledger = CostLedger(tmp_path / "ledger.db")
+    bucket = TokenBucket(
+        tmp_path / "other.db",
+        "parallel",
+        capacity=10,
+        refill_seconds=60,
+    )
+
+    with pytest.raises(ValueError, match="is not this ledger's store"):
+        _reserve_metered(ledger, bucket)
+
+
+@pytest.mark.parametrize("metered", [True, False], ids=["reserve_metered", "reserve"])
+def test_mirror_failure_rolls_back_reservation(tmp_path, metered):
+    db_path, ledger, bucket = _metered_store(tmp_path)
+    assert bucket.consume(now=100.0)
+    # A directory where the audit mirror belongs makes the durable append
+    # fail with a real OSError after the row is inserted.
+    ledger.mirror_path.mkdir()
+
+    with pytest.raises(OSError):
+        if metered:
+            _reserve_metered(ledger, bucket)
+        else:
+            ledger.reserve(
+                "s1",
+                "parallel",
+                0.001,
+                request_cap=0.001,
+                session_cap=0.05,
+                daily_cap=0.50,
+            )
+
+    assert _rows(db_path) == ([], (9.0, 100.0))

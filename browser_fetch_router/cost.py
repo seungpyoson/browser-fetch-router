@@ -7,9 +7,10 @@ import sqlite3
 import time
 import uuid
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, Literal
 
 from browser_fetch_router.paths import (
     SentinelLock,
@@ -17,7 +18,9 @@ from browser_fetch_router.paths import (
     ensure_private_dir,
 )
 
-# Provider-level token bucket defaults (capacity per refill window).
+# Provider-level token bucket defaults. A bucket holds `capacity` tokens and
+# refills continuously at capacity/refill_seconds tokens per second, so a full
+# bucket allows a burst of `capacity` calls before the steady rate applies.
 # Buckets are PROCESS-SHARED — every CLI invocation pulls from the same
 # table — but circuit breakers are SESSION-SCOPED.
 PROVIDER_BUCKETS: dict[str, dict[str, float]] = {
@@ -73,6 +76,16 @@ _COST_SCHEMA_STATEMENTS = (
 class CostStoreUnavailable(RuntimeError):
     def __init__(self) -> None:
         super().__init__("cost_store_unavailable")
+
+
+@dataclass(frozen=True)
+class MeteredReservation:
+    """Outcome of `CostLedger.reserve_metered`. `audit_id` is set only when
+    `status` is "reserved"; `retry_after_seconds` only when "rate_limited"."""
+
+    status: Literal["reserved", "cost_cap_exceeded", "rate_limited"]
+    audit_id: str | None = None
+    retry_after_seconds: float | None = None
 
 
 def _validated_bucket_state(
@@ -252,6 +265,72 @@ class CostLedger:
         a session-cap breach is refused like a daily-cap breach. Callers
         with their own budget use both so they cannot exhaust, or be
         locked out by, another provider's budget."""
+        outcome = self._reserve(
+            session_id,
+            provider,
+            amount,
+            request_cap=request_cap,
+            session_cap=session_cap,
+            daily_cap=daily_cap,
+            pool=pool,
+            session_lockout=session_lockout,
+            bucket=None,
+            now=None,
+        )
+        return outcome.audit_id if outcome.audit_id is not None else False
+
+    def reserve_metered(
+        self,
+        session_id: str,
+        provider: str,
+        amount: float,
+        *,
+        bucket: TokenBucket,
+        request_cap: float,
+        session_cap: float,
+        daily_cap: float,
+        pool: frozenset[str] | None = None,
+        session_lockout: bool = True,
+        now: float | None = None,
+    ) -> MeteredReservation:
+        """`reserve` plus one token from `bucket`, in the same transaction.
+
+        The caps are checked first, then the token is taken. Either refusal
+        rolls back the whole transaction, so a refused attempt neither
+        spends a token nor writes a cost row. `bucket` must live in this
+        ledger's database."""
+        if bucket.path.resolve() != self.path.resolve():
+            raise ValueError(
+                f"bucket store {bucket.path} is not this ledger's store {self.path}"
+            )
+        return self._reserve(
+            session_id,
+            provider,
+            amount,
+            request_cap=request_cap,
+            session_cap=session_cap,
+            daily_cap=daily_cap,
+            pool=pool,
+            session_lockout=session_lockout,
+            bucket=bucket,
+            now=now,
+        )
+
+    def _reserve(
+        self,
+        session_id: str,
+        provider: str,
+        amount: float,
+        *,
+        request_cap: float,
+        session_cap: float,
+        daily_cap: float,
+        pool: frozenset[str] | None,
+        session_lockout: bool,
+        bucket: TokenBucket | None,
+        now: float | None,
+    ) -> MeteredReservation:
+        refused = MeteredReservation("cost_cap_exceeded")
         if pool is not None and provider not in pool:
             raise ValueError(f"provider {provider!r} is not in pool {sorted(pool)!r}")
         # Class-E: guard non-finite caps as operator config bugs and
@@ -274,7 +353,7 @@ class CostLedger:
             if value < 0:
                 raise ValueError(f"{label} must be non-negative, got {value!r}")
         if not math.isfinite(amount) or amount < 0 or amount > request_cap:
-            return False
+            return refused
         today = datetime.now(UTC).date().isoformat()
         # Pre-check OUTSIDE the transaction for fast-path rejection. The
         # authoritative check happens inside `BEGIN IMMEDIATE` below — a
@@ -282,72 +361,94 @@ class CostLedger:
         # transaction would otherwise let us insert a cost row for an
         # already-disabled session (Greptile #1 on commit 7ffd4c8).
         if session_lockout and self.is_paid_disabled(session_id):
-            return False
+            return refused
         audit_id = str(uuid.uuid4())
         with _connect(self.path) as conn:
             conn.execute("BEGIN IMMEDIATE")
-            # In-transaction recheck of paid_disabled. Reading the
-            # paid_disabled_sessions table inside BEGIN IMMEDIATE
-            # guarantees we observe any commit by another process that
-            # raced our pre-check. Without this recheck the
-            # session_total query sees only committed `costs` rows —
-            # which never include the racing process's failed-and-
-            # rejected reservation — so a small `amount` can still pass
-            # the session_cap test even though the session is already
-            # paid-disabled.
-            already_disabled = session_lockout and conn.execute(
-                "SELECT 1 FROM paid_disabled_sessions WHERE session_id = ? LIMIT 1",
-                (session_id,),
-            ).fetchone() is not None
-            if already_disabled:
-                conn.execute("ROLLBACK")
-                return False
-            pool_filter = ""
-            pool_params: tuple[str, ...] = ()
-            if pool is not None:
-                ordered_pool = tuple(sorted(pool))
-                placeholders = ", ".join("?" for _ in ordered_pool)
-                pool_filter = f" AND provider IN ({placeholders})"
-                pool_params = ordered_pool
-            session_total = conn.execute(
-                "SELECT COALESCE(SUM(estimated_cost_usd), 0) FROM costs WHERE session_id = ?"
-                + pool_filter,
-                (session_id, *pool_params),
-            ).fetchone()[0]
-            daily_total = conn.execute(
-                "SELECT COALESCE(SUM(estimated_cost_usd), 0) FROM costs WHERE day = ?"
-                + pool_filter,
-                (today, *pool_params),
-            ).fetchone()[0]
-            if session_total + amount > session_cap and not session_lockout:
-                conn.execute("ROLLBACK")
-                return False
-            if session_total + amount > session_cap:
-                # Mark session as paid-disabled so subsequent attempts short-circuit.
+            try:
+                # In-transaction recheck of paid_disabled. Reading the
+                # paid_disabled_sessions table inside BEGIN IMMEDIATE
+                # guarantees we observe any commit by another process that
+                # raced our pre-check. Without this recheck the
+                # session_total query sees only committed `costs` rows —
+                # which never include the racing process's failed-and-
+                # rejected reservation — so a small `amount` can still pass
+                # the session_cap test even though the session is already
+                # paid-disabled.
+                already_disabled = session_lockout and conn.execute(
+                    "SELECT 1 FROM paid_disabled_sessions WHERE session_id = ? LIMIT 1",
+                    (session_id,),
+                ).fetchone() is not None
+                if already_disabled:
+                    conn.execute("ROLLBACK")
+                    return refused
+                pool_filter = ""
+                pool_params: tuple[str, ...] = ()
+                if pool is not None:
+                    ordered_pool = tuple(sorted(pool))
+                    placeholders = ", ".join("?" for _ in ordered_pool)
+                    pool_filter = f" AND provider IN ({placeholders})"
+                    pool_params = ordered_pool
+                session_total = conn.execute(
+                    "SELECT COALESCE(SUM(estimated_cost_usd), 0) FROM costs WHERE session_id = ?"
+                    + pool_filter,
+                    (session_id, *pool_params),
+                ).fetchone()[0]
+                daily_total = conn.execute(
+                    "SELECT COALESCE(SUM(estimated_cost_usd), 0) FROM costs WHERE day = ?"
+                    + pool_filter,
+                    (today, *pool_params),
+                ).fetchone()[0]
+                if session_total + amount > session_cap and not session_lockout:
+                    conn.execute("ROLLBACK")
+                    return refused
+                if session_total + amount > session_cap:
+                    # Mark session as paid-disabled so subsequent attempts short-circuit.
+                    conn.execute(
+                        "INSERT OR REPLACE INTO paid_disabled_sessions(session_id, reason, created_at) VALUES (?, ?, ?)",
+                        (session_id, "session_cap_exceeded", datetime.now(UTC).isoformat()),
+                    )
+                    conn.execute("COMMIT")
+                    return refused
+                if daily_total + amount > daily_cap:
+                    conn.execute("ROLLBACK")
+                    return refused
+                if bucket is not None:
+                    taken, retry_after = bucket._take_in_transaction(
+                        conn,
+                        now if now is not None else time.time(),
+                    )
+                    if not taken:
+                        conn.execute("ROLLBACK")
+                        return MeteredReservation(
+                            "rate_limited",
+                            retry_after_seconds=retry_after,
+                        )
                 conn.execute(
-                    "INSERT OR REPLACE INTO paid_disabled_sessions(session_id, reason, created_at) VALUES (?, ?, ?)",
-                    (session_id, "session_cap_exceeded", datetime.now(UTC).isoformat()),
+                    "INSERT INTO costs(audit_id, session_id, day, provider, estimated_cost_usd, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (audit_id, session_id, today, provider, amount, datetime.now(UTC).isoformat()),
                 )
+                # Mirror before COMMIT: if the audit line cannot be written,
+                # the rollback below drops the row (and any token taken), so
+                # the ledger never keeps a charge for a call the caller will
+                # not make. A COMMIT failure after the line is written leaves
+                # a mirror entry with no row, which overstates spend rather
+                # than hiding it.
+                self._mirror({
+                    "event": "reserve",
+                    "audit_id": audit_id,
+                    "session_id": session_id,
+                    "provider": provider,
+                    "amount_usd": amount,
+                    "day": today,
+                    "ts": datetime.now(UTC).isoformat(),
+                })
                 conn.execute("COMMIT")
-                return False
-            if daily_total + amount > daily_cap:
-                conn.execute("ROLLBACK")
-                return False
-            conn.execute(
-                "INSERT INTO costs(audit_id, session_id, day, provider, estimated_cost_usd, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                (audit_id, session_id, today, provider, amount, datetime.now(UTC).isoformat()),
-            )
-            conn.execute("COMMIT")
-        self._mirror({
-            "event": "reserve",
-            "audit_id": audit_id,
-            "session_id": session_id,
-            "provider": provider,
-            "amount_usd": amount,
-            "day": today,
-            "ts": datetime.now(UTC).isoformat(),
-        })
-        return audit_id
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+        return MeteredReservation("reserved", audit_id=audit_id)
 
     def release(self, handle: str | int | None) -> bool:
         if not handle:
@@ -466,46 +567,11 @@ class TokenBucket:
         try:
             with _connect(self.path) as conn:
                 conn.execute("BEGIN IMMEDIATE")
-                row = conn.execute(
-                    "SELECT tokens, updated_at FROM token_buckets WHERE provider = ?",
-                    (self.provider,),
-                ).fetchone()
-                if row is None:
-                    tokens, updated_at = self.capacity, now
-                else:
-                    tokens, updated_at = _validated_bucket_state(
-                        row,
-                        capacity=self.capacity,
-                    )
-                elapsed = max(0.0, now - updated_at)
-                # Keep ordinary backward corrections from refilling, but do
-                # not preserve a bad future timestamp beyond one refill
-                # window after the wall clock is corrected.
-                effective_now = min(
-                    max(now, updated_at),
-                    now + self.refill_seconds,
-                )
-                tokens = min(
-                    self.capacity,
-                    tokens + elapsed * self.capacity / self.refill_seconds,
-                )
-                if tokens >= 1.0:
-                    tokens -= 1.0
-                    conn.execute(
-                        "INSERT INTO token_buckets(provider, tokens, updated_at) VALUES (?, ?, ?) "
-                        "ON CONFLICT(provider) DO UPDATE SET tokens=excluded.tokens, updated_at=excluded.updated_at",
-                        (self.provider, tokens, effective_now),
-                    )
-                    conn.execute("COMMIT")
-                    return True
-                # Persist the refilled state so future callers see the new floor.
-                conn.execute(
-                    "INSERT INTO token_buckets(provider, tokens, updated_at) VALUES (?, ?, ?) "
-                    "ON CONFLICT(provider) DO UPDATE SET tokens=excluded.tokens, updated_at=excluded.updated_at",
-                    (self.provider, tokens, effective_now),
-                )
+                taken, _retry_after = self._take_in_transaction(conn, now)
+                # Persist the refilled state even on refusal so future
+                # callers see the new floor.
                 conn.execute("COMMIT")
-                return False
+                return taken
         except (OSError, sqlite3.Error):
             raise CostStoreUnavailable() from None
 
@@ -514,37 +580,78 @@ class TokenBucket:
         try:
             with _connect(self.path) as conn:
                 conn.execute("BEGIN IMMEDIATE")
-                row = conn.execute(
-                    "SELECT tokens, updated_at FROM token_buckets WHERE provider = ?",
-                    (self.provider,),
-                ).fetchone()
+                row = self._read_row(conn)
                 if row is None:
                     conn.execute("COMMIT")
                     return 0.0
-                tokens, updated_at = _validated_bucket_state(
-                    row,
-                    capacity=self.capacity,
-                )
-                elapsed = max(0.0, now - updated_at)
-                effective_now = min(
-                    max(now, updated_at),
-                    now + self.refill_seconds,
-                )
-                tokens = min(
-                    self.capacity,
-                    tokens + elapsed * self.capacity / self.refill_seconds,
-                )
+                tokens, effective_now = self._refilled(row, now)
                 # Normalize a corrected future timestamp here too, so this
                 # method's retry delay is actionable even when it is the first
                 # bucket operation after the correction.
-                conn.execute(
-                    "INSERT INTO token_buckets(provider, tokens, updated_at) VALUES (?, ?, ?) "
-                    "ON CONFLICT(provider) DO UPDATE SET tokens=excluded.tokens, updated_at=excluded.updated_at",
-                    (self.provider, tokens, effective_now),
-                )
+                self._store(conn, tokens, effective_now)
                 conn.execute("COMMIT")
         except (OSError, sqlite3.Error):
             raise CostStoreUnavailable() from None
+        return self._retry_after(tokens, effective_now, now)
+
+    def _take_in_transaction(
+        self,
+        conn: sqlite3.Connection,
+        now: float,
+    ) -> tuple[bool, float]:
+        """Refill, then take one token if available, inside the caller's
+        open transaction. Returns (taken, retry_after_seconds); the caller
+        decides whether to COMMIT or ROLLBACK."""
+        tokens, effective_now = self._refilled(self._read_row(conn), now)
+        taken = tokens >= 1.0
+        if taken:
+            tokens -= 1.0
+        self._store(conn, tokens, effective_now)
+        if taken:
+            return True, 0.0
+        return False, self._retry_after(tokens, effective_now, now)
+
+    def _read_row(self, conn: sqlite3.Connection) -> tuple[object, object] | None:
+        return conn.execute(
+            "SELECT tokens, updated_at FROM token_buckets WHERE provider = ?",
+            (self.provider,),
+        ).fetchone()
+
+    def _refilled(
+        self,
+        row: tuple[object, object] | None,
+        now: float,
+    ) -> tuple[float, float]:
+        if row is None:
+            return self.capacity, now
+        tokens, updated_at = _validated_bucket_state(row, capacity=self.capacity)
+        elapsed = max(0.0, now - updated_at)
+        # Keep ordinary backward corrections from refilling, but do
+        # not preserve a bad future timestamp beyond one refill
+        # window after the wall clock is corrected.
+        effective_now = min(
+            max(now, updated_at),
+            now + self.refill_seconds,
+        )
+        tokens = min(
+            self.capacity,
+            tokens + elapsed * self.capacity / self.refill_seconds,
+        )
+        return tokens, effective_now
+
+    def _store(
+        self,
+        conn: sqlite3.Connection,
+        tokens: float,
+        updated_at: float,
+    ) -> None:
+        conn.execute(
+            "INSERT INTO token_buckets(provider, tokens, updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(provider) DO UPDATE SET tokens=excluded.tokens, updated_at=excluded.updated_at",
+            (self.provider, tokens, updated_at),
+        )
+
+    def _retry_after(self, tokens: float, effective_now: float, now: float) -> float:
         if tokens >= 1.0:
             return 0.0
         clock_catchup = max(0.0, effective_now - now)

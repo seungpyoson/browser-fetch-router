@@ -150,6 +150,7 @@ def test_non_jina_routes_ignore_jina_auth_flag(
 
 def test_router_uses_distinct_provider_scoped_clients(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PARALLEL_API_KEY", "test-parallel-key")
     from browser_fetch_router import read_web as module
 
     class JinaClient:
@@ -174,13 +175,19 @@ def test_router_uses_distinct_provider_scoped_clients(monkeypatch, tmp_path):
         "provider_credential",
         lambda _env_var: SYNTHETIC_JINA_KEY,
     )
+    from browser_fetch_router.cost import TokenBucket
 
-    class Bucket:
-        def __init__(self, *_args, **_kwargs):
-            pass
-
+    class OpenJinaBucket:
         def consume(self):
             return True
+
+    def Bucket(path, provider, **kwargs):
+        # Only the Jina limiter is stubbed; the Parallel fallback needs the
+        # real bucket because read_web takes its token inside the ledger
+        # transaction.
+        if provider == "parallel":
+            return TokenBucket(path, provider, **kwargs)
+        return OpenJinaBucket()
 
     def fake_jina(
         url,
@@ -888,6 +895,7 @@ def test_shared_parallel_cache_reused_without_allow_paid_across_jina_modes(
     tmp_path,
 ):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PARALLEL_API_KEY", "test-parallel-key")
     from browser_fetch_router import read_web as module
 
     calls = {"jina": 0, "parallel": 0}
@@ -993,6 +1001,7 @@ def test_concurrent_cross_mode_fallback_dispatches_parallel_once(
     tmp_path,
 ):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PARALLEL_API_KEY", "test-parallel-key")
     from browser_fetch_router import read_web as module
 
     primary_barrier = threading.Barrier(2)
@@ -1011,13 +1020,19 @@ def test_concurrent_cross_mode_fallback_dispatches_parallel_once(
         "provider_credential",
         lambda _env_var: SYNTHETIC_JINA_KEY,
     )
+    from browser_fetch_router.cost import TokenBucket
 
-    class Bucket:
-        def __init__(self, *_args, **_kwargs):
-            pass
-
+    class OpenJinaBucket:
         def consume(self):
             return True
+
+    def Bucket(path, provider, **kwargs):
+        # Only the Jina limiter is stubbed; the Parallel fallback needs the
+        # real bucket because read_web takes its token inside the ledger
+        # transaction.
+        if provider == "parallel":
+            return TokenBucket(path, provider, **kwargs)
+        return OpenJinaBucket()
 
     def fake_jina(*_args, **_kwargs):
         primary_barrier.wait(timeout=2.0)
@@ -1080,6 +1095,7 @@ def test_shared_fallback_cache_write_precedes_shared_lock_release(
     tmp_path,
 ):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PARALLEL_API_KEY", "test-parallel-key")
     from browser_fetch_router import read_web as module
     from browser_fetch_router.cache import cache_key
     from browser_fetch_router.url_safety import normalize_and_validate_url
@@ -1142,6 +1158,7 @@ def test_shared_fallback_cache_write_precedes_shared_lock_release(
 
 def test_shared_fallback_lock_timeout_proceeds_best_effort(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PARALLEL_API_KEY", "test-parallel-key")
     from browser_fetch_router import read_web as module
     from browser_fetch_router.cache import cache_key
     from browser_fetch_router.url_safety import normalize_and_validate_url
@@ -1566,13 +1583,67 @@ def _cost_rows(session_id=None):
         return conn.execute(query, params).fetchall()
 
 
-def test_parallel_fallback_records_each_call_in_cost_ledger(monkeypatch, tmp_path):
-    monkeypatch.setenv("HOME", str(tmp_path))
+FROZEN_NOW = 1_800_000_000.0
+
+
+class _FrozenClock:
+    """Stands in for the `time` module inside cost.py: wall-clock reads
+    return one fixed instant, so token counts are exact; everything else
+    (monotonic deadlines, sleep) is the real module."""
+
+    def __init__(self, now):
+        self.now = now
+
+    def time(self):
+        return self.now
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+def _freeze_cost_clock(monkeypatch, now=FROZEN_NOW):
+    from browser_fetch_router import cost
+
+    monkeypatch.setattr(cost, "time", _FrozenClock(now))
+
+
+def _parallel_bucket_row():
     from contextlib import closing
 
-    from browser_fetch_router import read_web as module
     from browser_fetch_router.paths import state_dir
 
+    db_path = state_dir() / "cost.db"
+    if not db_path.exists():
+        return None
+    with closing(sqlite3.connect(db_path)) as conn:
+        return conn.execute(
+            "SELECT tokens, updated_at FROM token_buckets WHERE provider = 'parallel'"
+        ).fetchone()
+
+
+def _seed_parallel_bucket(tokens, updated_at=FROZEN_NOW):
+    from contextlib import closing
+
+    from browser_fetch_router.cost import TokenBucket
+    from browser_fetch_router.paths import state_dir
+
+    db_path = state_dir() / "cost.db"
+    TokenBucket(db_path, "parallel", capacity=10, refill_seconds=60)
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO token_buckets(provider, tokens, updated_at) VALUES ('parallel', ?, ?) "
+            "ON CONFLICT(provider) DO UPDATE SET tokens=excluded.tokens, updated_at=excluded.updated_at",
+            (tokens, updated_at),
+        )
+    assert _parallel_bucket_row() == (tokens, updated_at)
+
+
+def test_parallel_fallback_records_each_call_in_cost_ledger(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PARALLEL_API_KEY", "test-parallel-key")
+    from browser_fetch_router import read_web as module
+
+    _freeze_cost_clock(monkeypatch)
     calls = []
 
     def counting_parallel(*args, **kwargs):
@@ -1604,13 +1675,8 @@ def test_parallel_fallback_records_each_call_in_cost_ledger(monkeypatch, tmp_pat
         ("sess-ledger", "parallel", module.PARALLEL_EXTRACT_COST_USD),
         ("sess-ledger", "parallel", module.PARALLEL_EXTRACT_COST_USD),
     ]
-    with closing(sqlite3.connect(state_dir() / "cost.db")) as conn:
-        tokens = conn.execute(
-            "SELECT tokens FROM token_buckets WHERE provider = 'parallel'"
-        ).fetchone()[0]
-    # Two of the ten tokens spent; refill over the test's few milliseconds
-    # is far below one token.
-    assert 8.0 <= tokens < 9.0
+    # Two of the ten tokens spent; the frozen clock adds no refill.
+    assert _parallel_bucket_row() == (8.0, FROZEN_NOW)
 
 
 def test_parallel_fallback_uses_parallel_bucket_and_stops_when_empty(
@@ -1618,22 +1684,26 @@ def test_parallel_fallback_uses_parallel_bucket_and_stops_when_empty(
     tmp_path,
 ):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PARALLEL_API_KEY", "test-parallel-key")
     from browser_fetch_router import read_web as module
+    from browser_fetch_router.cost import TokenBucket
     from browser_fetch_router.paths import state_dir
 
+    _freeze_cost_clock(monkeypatch)
+    _seed_parallel_bucket(0.0)
     args = []
 
-    class ExhaustedBucket:
+    class RecordingBucket(TokenBucket):
         def __init__(self, path, provider, *, capacity, refill_seconds):
             args.append((path, provider, capacity, refill_seconds))
+            super().__init__(
+                path,
+                provider,
+                capacity=capacity,
+                refill_seconds=refill_seconds,
+            )
 
-        def consume(self):
-            return False
-
-        def retry_after_seconds(self):
-            return 4.0
-
-    monkeypatch.setattr(module, "TokenBucket", ExhaustedBucket)
+    monkeypatch.setattr(module, "TokenBucket", RecordingBucket)
     monkeypatch.setattr(module, "fetch_jina", _jina_insufficient)
     monkeypatch.setattr(module, "fetch_parallel", _forbidden_parallel)
 
@@ -1648,8 +1718,10 @@ def test_parallel_fallback_uses_parallel_bucket_and_stops_when_empty(
     assert result["status"] == "rate_limited"
     assert result["provider"] == "parallel"
     assert result["error"]["code"] == "parallel_local_rate_limited"
-    assert result["error"]["retry_after_seconds"] == 4.0
+    # One token short at 10 tokens per 60 seconds.
+    assert result["error"]["retry_after_seconds"] == 6.0
     assert _cost_rows() == []
+    assert _parallel_bucket_row() == (0.0, FROZEN_NOW)
 
 
 def test_parallel_fallback_real_bucket_refuses_eleventh_call_in_a_minute(
@@ -1657,8 +1729,10 @@ def test_parallel_fallback_real_bucket_refuses_eleventh_call_in_a_minute(
     tmp_path,
 ):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PARALLEL_API_KEY", "test-parallel-key")
     from browser_fetch_router import read_web as module
 
+    _freeze_cost_clock(monkeypatch)
     calls = []
 
     def counting_parallel(*args, **kwargs):
@@ -1668,27 +1742,31 @@ def test_parallel_fallback_real_bucket_refuses_eleventh_call_in_a_minute(
     monkeypatch.setattr(module, "fetch_jina", _jina_insufficient)
     monkeypatch.setattr(module, "fetch_parallel", counting_parallel)
 
-    statuses = [
+    results = [
         module.read_web(
             f"https://example.com/burst-{index}",
             allow_paid=True,
             no_cache=True,
             session_id="sess-burst",
-        )["status"]
+        )
         for index in range(11)
     ]
 
-    assert statuses == ["ok"] * 10 + ["rate_limited"]
+    assert [result["status"] for result in results] == ["ok"] * 10 + ["rate_limited"]
+    assert results[10]["error"]["retry_after_seconds"] == 6.0
     assert len(calls) == 10
     assert len(_cost_rows("sess-burst")) == 10
+    assert _parallel_bucket_row() == (0.0, FROZEN_NOW)
 
 
 def test_parallel_fallback_session_cap_blocks_call(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PARALLEL_API_KEY", "test-parallel-key")
     from browser_fetch_router import read_web as module
     from browser_fetch_router.cost import CostLedger
     from browser_fetch_router.paths import state_dir
 
+    _freeze_cost_clock(monkeypatch)
     calls = []
 
     def counting_parallel(*args, **kwargs):
@@ -1719,6 +1797,8 @@ def test_parallel_fallback_session_cap_blocks_call(monkeypatch, tmp_path):
     assert results[2]["error"]["session_cap_usd"] == 0.002
     assert len(calls) == 2
     assert len(_cost_rows("sess-cap")) == 2
+    # The refused third attempt spent no token.
+    assert _parallel_bucket_row() == (8.0, FROZEN_NOW)
     # Parallel's cap never locks the session out of other paid providers.
     assert not CostLedger(state_dir() / "cost.db").is_paid_disabled("sess-cap")
 
@@ -1734,8 +1814,10 @@ def test_parallel_fallback_session_cap_blocks_call(monkeypatch, tmp_path):
 
 def test_parallel_fallback_daily_cap_spans_sessions(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PARALLEL_API_KEY", "test-parallel-key")
     from browser_fetch_router import read_web as module
 
+    _freeze_cost_clock(monkeypatch)
     calls = []
 
     def counting_parallel(*args, **kwargs):
@@ -1764,10 +1846,13 @@ def test_parallel_fallback_daily_cap_spans_sessions(monkeypatch, tmp_path):
     assert second["error"]["code"] == "parallel_cost_cap_exceeded"
     assert second["error"]["daily_cap_usd"] == 0.001
     assert len(calls) == 1
+    # The refused second attempt spent no token.
+    assert _parallel_bucket_row() == (9.0, FROZEN_NOW)
 
 
 def test_parallel_fallback_ignores_hosted_browser_spend(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PARALLEL_API_KEY", "test-parallel-key")
     from browser_fetch_router import read_web as module
     from browser_fetch_router.cost import CostLedger
     from browser_fetch_router.paths import state_dir
@@ -1826,6 +1911,7 @@ def test_parallel_fallback_ignores_hosted_browser_spend(monkeypatch, tmp_path):
 )
 def test_parallel_failed_call_keeps_its_ledger_row(monkeypatch, tmp_path, failure):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PARALLEL_API_KEY", "test-parallel-key")
     from browser_fetch_router import read_web as module
 
     monkeypatch.setattr(module, "fetch_jina", _jina_insufficient)
@@ -1847,6 +1933,7 @@ def test_parallel_failed_call_keeps_its_ledger_row(monkeypatch, tmp_path, failur
 
 def test_parallel_exception_keeps_its_ledger_row(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PARALLEL_API_KEY", "test-parallel-key")
     from browser_fetch_router import read_web as module
 
     def exploding_parallel(*_args, **_kwargs):
@@ -1868,19 +1955,31 @@ def test_parallel_exception_keeps_its_ledger_row(monkeypatch, tmp_path):
     ]
 
 
-def test_parallel_missing_key_releases_reservation_without_request(
+@pytest.mark.parametrize("key", [None, "bad\x01key"], ids=["missing", "malformed"])
+def test_parallel_missing_key_spends_no_token_and_writes_no_row(
     monkeypatch,
     tmp_path,
+    key,
 ):
     monkeypatch.setenv("HOME", str(tmp_path))
+    if key is None:
+        monkeypatch.delenv("PARALLEL_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("PARALLEL_API_KEY", key)
+    from browser_fetch_router import env_allowlist
     from browser_fetch_router import read_web as module
-    from browser_fetch_router.providers import parallel as parallel_provider
+
+    # The malformed-key warning is emitted once per process; keep this
+    # test's warning out of the process-wide record other tests assert on.
+    monkeypatch.setattr(env_allowlist, "_WARNED_MALFORMED_CREDS", set())
+
+    _freeze_cost_clock(monkeypatch)
+    _seed_parallel_bucket(10.0)
 
     class NoRequestClient:
         def request(self, *_args, **_kwargs):
             raise AssertionError("missing key still sent a request")
 
-    monkeypatch.setattr(parallel_provider, "provider_credential", lambda _name: None)
     monkeypatch.setattr(module, "fetch_jina", _jina_insufficient)
 
     result = module.read_web(
@@ -1895,18 +1994,24 @@ def test_parallel_missing_key_releases_reservation_without_request(
 
     assert result["status"] == "quota_or_key_missing"
     assert result["error"]["code"] == "parallel_key_missing"
-    assert _cost_rows("sess-no-key") == []
+    assert _cost_rows() == []
+    assert _parallel_bucket_row() == (10.0, FROZEN_NOW)
 
 
-@pytest.mark.parametrize("broken", ["bucket", "ledger"])
+@pytest.mark.parametrize("broken", ["bucket", "ledger", "mirror"])
 def test_parallel_cost_controls_unavailable_blocks_call(
     monkeypatch,
     tmp_path,
     broken,
 ):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PARALLEL_API_KEY", "test-parallel-key")
     from browser_fetch_router import read_web as module
     from browser_fetch_router.cost import CostStoreUnavailable
+    from browser_fetch_router.paths import state_dir
+
+    _freeze_cost_clock(monkeypatch)
+    _seed_parallel_bucket(10.0)
 
     class Broken:
         def __init__(self, *_args, **_kwargs):
@@ -1914,8 +2019,12 @@ def test_parallel_cost_controls_unavailable_blocks_call(
 
     if broken == "bucket":
         monkeypatch.setattr(module, "TokenBucket", Broken)
-    else:
+    elif broken == "ledger":
         monkeypatch.setattr(module, "CostLedger", Broken)
+    else:
+        # A directory where the audit mirror belongs makes the durable
+        # append fail with a real OSError after the row is inserted.
+        (state_dir() / "cost.jsonl").mkdir()
     monkeypatch.setattr(module, "fetch_jina", _jina_insufficient)
     monkeypatch.setattr(module, "fetch_parallel", _forbidden_parallel)
 
@@ -1928,12 +2037,17 @@ def test_parallel_cost_controls_unavailable_blocks_call(
 
     assert result["status"] == "tool_setup_failed"
     assert result["error"]["code"] == "parallel_cost_controls_unavailable"
+    assert _cost_rows() == []
+    assert _parallel_bucket_row() == (10.0, FROZEN_NOW)
 
 
 def test_parallel_fallback_requires_session_id(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PARALLEL_API_KEY", "test-parallel-key")
     from browser_fetch_router import read_web as module
 
+    _freeze_cost_clock(monkeypatch)
+    _seed_parallel_bucket(10.0)
     monkeypatch.setattr(module, "fetch_jina", _jina_insufficient)
     monkeypatch.setattr(module, "fetch_parallel", _forbidden_parallel)
 
@@ -1946,3 +2060,4 @@ def test_parallel_fallback_requires_session_id(monkeypatch, tmp_path):
     assert result["status"] == "usage_error"
     assert result["error"]["code"] == "parallel_session_id_missing"
     assert _cost_rows() == []
+    assert _parallel_bucket_row() == (10.0, FROZEN_NOW)
