@@ -3,6 +3,7 @@ import sqlite3
 import stat
 import time
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -912,3 +913,186 @@ def test_cost_controls_failure_reason_rejects_unknown_causes():
 
     with pytest.raises(TypeError, match="ValueError"):
         cost_controls_failure_reason(ValueError("bad cap"))
+
+
+# --- Clock reads happen under the cost.db write lock -------------------------
+
+_BEFORE_MIDNIGHT = datetime(2027, 1, 15, 23, 59, 59, 900_000, tzinfo=UTC).timestamp()
+_AFTER_MIDNIGHT = datetime(2027, 1, 16, 0, 0, 0, 100_000, tzinfo=UTC).timestamp()
+
+
+class _WallClock:
+    """Stands in for the `time` module inside cost.py: wall-clock reads
+    return `now`; everything else (monotonic deadlines, sleep) is real."""
+
+    def __init__(self, now):
+        self.now = now
+
+    def time(self):
+        return self.now
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+class _LockCrossesMidnight:
+    """A cost.db connection whose BEGIN IMMEDIATE returns after midnight:
+    the wait for the write lock crossed into the next UTC day."""
+
+    def __init__(self, conn, clock):
+        self._conn = conn
+        self._clock = clock
+
+    def execute(self, sql, *params):
+        cursor = self._conn.execute(sql, *params)
+        if sql == "BEGIN IMMEDIATE":
+            self._clock.now = _AFTER_MIDNIGHT
+        return cursor
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+def _cross_midnight_on_lock(monkeypatch):
+    """Make cost.py's wall clock (both `time.time()` and `datetime.now`)
+    read 23:59:59.9 UTC until a cost.db write lock is taken and 00:00:00.1
+    the next day from then on. Construct stores before calling this."""
+    from browser_fetch_router import cost
+
+    clock = _WallClock(_BEFORE_MIDNIGHT)
+
+    class ClockDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromtimestamp(clock.now, tz)
+
+    real_connect = cost._connect
+
+    @contextmanager
+    def connect(path, **kwargs):
+        with real_connect(path, **kwargs) as conn:
+            yield _LockCrossesMidnight(conn, clock)
+
+    monkeypatch.setattr(cost, "time", clock)
+    monkeypatch.setattr(cost, "datetime", ClockDatetime)
+    monkeypatch.setattr(cost, "_connect", connect)
+
+
+def _seed_cost_row(db_path, *, session_id, day, amount):
+    from contextlib import closing
+
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO costs(audit_id, session_id, day, provider, estimated_cost_usd, created_at) "
+            "VALUES (?, ?, ?, 'parallel', ?, ?)",
+            (f"seed-{session_id}-{day}", session_id, day, amount, f"{day}T12:00:00+00:00"),
+        )
+
+
+@pytest.mark.parametrize("metered", [True, False], ids=["reserve_metered", "reserve"])
+@pytest.mark.parametrize(
+    ("full_day", "expected"),
+    [("2027-01-15", "reserved"), ("2027-01-16", "cost_cap_exceeded")],
+    ids=["previous-day-full", "new-day-full"],
+)
+def test_reservation_checks_and_charges_the_day_the_lock_is_taken(
+    tmp_path,
+    monkeypatch,
+    metered,
+    full_day,
+    expected,
+):
+    """Finding: the UTC day was read before BEGIN IMMEDIATE. A lock wait
+    across midnight then checked and charged the previous day's budget."""
+    import json
+    from contextlib import closing
+
+    db_path, ledger, bucket = _metered_store(tmp_path)
+    # Another session already spent the whole daily cap on `full_day`.
+    _seed_cost_row(db_path, session_id="other", day=full_day, amount=0.001)
+    _cross_midnight_on_lock(monkeypatch)
+
+    caps = {"request_cap": 0.001, "session_cap": 0.05, "daily_cap": 0.001}
+    if metered:
+        outcome = _reserve_metered(ledger, bucket, "s1", now=None, **caps).status
+    else:
+        reserved = ledger.reserve("s1", "parallel", 0.001, **caps)
+        outcome = "reserved" if reserved else "cost_cap_exceeded"
+
+    assert outcome == expected
+    with closing(sqlite3.connect(db_path)) as conn:
+        rows = conn.execute(
+            "SELECT day, created_at FROM costs WHERE session_id = 's1'"
+        ).fetchall()
+        bucket_row = conn.execute(
+            "SELECT updated_at FROM token_buckets WHERE provider = 'parallel'"
+        ).fetchone()
+    if expected == "reserved":
+        assert rows == [("2027-01-16", "2027-01-16T00:00:00.100000+00:00")]
+        mirrored = json.loads(ledger.mirror_path.read_text().splitlines()[-1])
+        assert (mirrored["day"], mirrored["ts"]) == (
+            "2027-01-16",
+            "2027-01-16T00:00:00.100000+00:00",
+        )
+        if metered:
+            assert bucket_row == (_AFTER_MIDNIGHT,)
+    else:
+        assert rows == []
+
+
+@pytest.mark.parametrize("operation", ["consume", "retry_after_seconds"])
+def test_token_bucket_reads_the_clock_after_taking_the_lock(
+    tmp_path,
+    monkeypatch,
+    operation,
+):
+    from contextlib import closing
+
+    from browser_fetch_router.cost import TokenBucket
+
+    db_path = tmp_path / "cost.db"
+    bucket = TokenBucket(db_path, "parallel", capacity=10, refill_seconds=60)
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO token_buckets(provider, tokens, updated_at) VALUES ('parallel', 0.0, ?)",
+            (_BEFORE_MIDNIGHT,),
+        )
+    _cross_midnight_on_lock(monkeypatch)
+
+    result = getattr(bucket, operation)()
+
+    # The 0.2 s spent waiting for the lock refills 0.2 * 10 / 60 tokens,
+    # leaving 29/30 of a token (5.8 s) to wait for.
+    if operation == "consume":
+        assert result is False
+    else:
+        assert result == pytest.approx(5.8)
+    with closing(sqlite3.connect(db_path)) as conn:
+        tokens, updated_at = conn.execute(
+            "SELECT tokens, updated_at FROM token_buckets WHERE provider = 'parallel'"
+        ).fetchone()
+    assert updated_at == _AFTER_MIDNIGHT
+    assert tokens == pytest.approx(0.2 * 10 / 60)
+
+
+def test_circuit_breaker_opens_from_the_time_the_lock_is_taken(tmp_path, monkeypatch):
+    from contextlib import closing
+
+    from browser_fetch_router.cost import CIRCUIT_BREAKER_OPEN_SECONDS, CircuitBreaker
+
+    db_path = tmp_path / "cost.db"
+    breaker = CircuitBreaker(db_path, "s1", "parallel")
+    # Two failures already recorded; the next one opens the breaker.
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO circuit_breakers(session_id, provider, consecutive_failures, opened_until) "
+            "VALUES ('s1', 'parallel', 2, NULL)"
+        )
+    _cross_midnight_on_lock(monkeypatch)
+
+    assert breaker.record_failure() is True
+    with closing(sqlite3.connect(db_path)) as conn:
+        (opened_until,) = conn.execute(
+            "SELECT opened_until FROM circuit_breakers WHERE session_id = 's1'"
+        ).fetchone()
+    assert opened_until == _AFTER_MIDNIGHT + CIRCUIT_BREAKER_OPEN_SECONDS

@@ -336,7 +336,9 @@ class CostLedger:
         refusal rolls the transaction back; a rate-limit refusal commits
         only the bucket's refill state (including a clock-correction
         clamp), as `TokenBucket.consume` does. `bucket` must live in this
-        ledger's database."""
+        ledger's database. `now` replaces the wall clock for the bucket
+        only; without it the bucket uses the same in-lock clock read as
+        the caps."""
         if bucket.path.resolve() != self.path.resolve():
             raise ValueError(
                 f"bucket store {bucket.path} is not this ledger's store {self.path}"
@@ -392,7 +394,6 @@ class CostLedger:
                 raise ValueError(f"{label} must be non-negative, got {value!r}")
         if not math.isfinite(amount) or amount < 0 or amount > request_cap:
             return refused
-        today = datetime.now(UTC).date().isoformat()
         # Pre-check OUTSIDE the transaction for fast-path rejection. The
         # authoritative check happens inside `BEGIN IMMEDIATE` below — a
         # process that hits the cap between this pre-check and our own
@@ -404,6 +405,16 @@ class CostLedger:
         with _connect(self.path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                # The clock is read once, only now that the write lock is
+                # held. The UTC day the caps check and the row charges, the
+                # row and mirror timestamps, and the bucket refill all use
+                # this instant. A read taken before BEGIN IMMEDIATE could
+                # name the previous day if the lock wait crossed midnight,
+                # and that day's budget would be checked and charged.
+                wall_now = time.time()
+                moment = datetime.fromtimestamp(wall_now, UTC)
+                today = moment.date().isoformat()
+                stamp = moment.isoformat()
                 # In-transaction recheck of paid_disabled. Reading the
                 # paid_disabled_sessions table inside BEGIN IMMEDIATE
                 # guarantees we observe any commit by another process that
@@ -444,7 +455,7 @@ class CostLedger:
                     # Mark session as paid-disabled so subsequent attempts short-circuit.
                     conn.execute(
                         "INSERT OR REPLACE INTO paid_disabled_sessions(session_id, reason, created_at) VALUES (?, ?, ?)",
-                        (session_id, "session_cap_exceeded", datetime.now(UTC).isoformat()),
+                        (session_id, "session_cap_exceeded", stamp),
                     )
                     conn.execute("COMMIT")
                     return refused
@@ -454,7 +465,7 @@ class CostLedger:
                 if bucket is not None:
                     taken, retry_after = bucket._take_in_transaction(
                         conn,
-                        now if now is not None else time.time(),
+                        now if now is not None else wall_now,
                     )
                     if not taken:
                         # Nothing else has been written in this
@@ -470,7 +481,7 @@ class CostLedger:
                         )
                 conn.execute(
                     "INSERT INTO costs(audit_id, session_id, day, provider, estimated_cost_usd, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                    (audit_id, session_id, today, provider, amount, datetime.now(UTC).isoformat()),
+                    (audit_id, session_id, today, provider, amount, stamp),
                 )
                 # Mirror before COMMIT: if the audit line cannot be written,
                 # the rollback below drops the row (and any token taken), so
@@ -487,7 +498,7 @@ class CostLedger:
                         "provider": provider,
                         "amount_usd": amount,
                         "day": today,
-                        "ts": datetime.now(UTC).isoformat(),
+                        "ts": stamp,
                     },
                     lock_timeout_seconds=MIRROR_LOCK_TIMEOUT_SECONDS,
                 )
@@ -629,11 +640,15 @@ class TokenBucket:
         _initialize_cost_store(self.path)
 
     def consume(self, *, now: float | None = None) -> bool:
-        now = now if now is not None else time.time()
         try:
             with _connect(self.path) as conn:
                 conn.execute("BEGIN IMMEDIATE")
-                taken, _retry_after = self._take_in_transaction(conn, now)
+                # Read the clock only once the write lock is held, so the
+                # refill covers any time spent waiting for it.
+                taken, _retry_after = self._take_in_transaction(
+                    conn,
+                    now if now is not None else time.time(),
+                )
                 # Persist the refilled state even on refusal so future
                 # callers see the new floor.
                 conn.execute("COMMIT")
@@ -642,15 +657,16 @@ class TokenBucket:
             raise CostStoreUnavailable() from None
 
     def retry_after_seconds(self, *, now: float | None = None) -> float:
-        now = now if now is not None else time.time()
         try:
             with _connect(self.path) as conn:
                 conn.execute("BEGIN IMMEDIATE")
+                # As in `consume`: the clock is read under the write lock.
+                clock = now if now is not None else time.time()
                 row = self._read_row(conn)
                 if row is None:
                     conn.execute("COMMIT")
                     return 0.0
-                tokens, effective_now = self._refilled(row, now)
+                tokens, effective_now = self._refilled(row, clock)
                 # Normalize a corrected future timestamp here too, so this
                 # method's retry delay is actionable even when it is the first
                 # bucket operation after the correction.
@@ -658,7 +674,7 @@ class TokenBucket:
                 conn.execute("COMMIT")
         except (OSError, sqlite3.Error):
             raise CostStoreUnavailable() from None
-        return self._retry_after(tokens, effective_now, now)
+        return self._retry_after(tokens, effective_now, clock)
 
     def _take_in_transaction(
         self,
@@ -748,9 +764,12 @@ class CircuitBreaker:
         return bool(opened_until and opened_until > now)
 
     def record_failure(self, *, now: float | None = None) -> bool:
-        now = now if now is not None else time.time()
         with _connect(self.path) as conn:
             conn.execute("BEGIN IMMEDIATE")
+            # The open window starts when the write lock is held, not
+            # before the wait for it.
+            if now is None:
+                now = time.time()
             row = conn.execute(
                 "SELECT consecutive_failures FROM circuit_breakers WHERE session_id = ? AND provider = ?",
                 (self.session_id, self.provider),
