@@ -14,6 +14,7 @@ from browser_fetch_router.cost import (
     CostLedger,
     CostStoreUnavailable,
     TokenBucket,
+    cost_controls_failure_reason,
 )
 from browser_fetch_router.env_allowlist import (
     provider_credential,
@@ -490,11 +491,12 @@ def _capped_parallel_fetch(
             pool=PARALLEL_COST_POOL,
             session_lockout=False,
         )
-    except (CostStoreUnavailable, sqlite3.Error, OSError):
+    except (CostStoreUnavailable, sqlite3.Error, OSError) as exc:
         return _parallel_local_result(
             "tool_setup_failed",
             code="parallel_cost_controls_unavailable",
             message="Parallel rate limiter or cost ledger is unavailable; no paid call was made",
+            reason=cost_controls_failure_reason(exc),
         )
     if reservation.status == "rate_limited":
         return _parallel_local_result(

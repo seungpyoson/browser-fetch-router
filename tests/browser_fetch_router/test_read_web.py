@@ -2011,15 +2011,26 @@ def test_parallel_missing_key_spends_no_token_and_writes_no_row(
     assert _parallel_bucket_row() == (10.0, FROZEN_NOW)
 
 
-@pytest.mark.parametrize("broken", ["bucket", "ledger", "mirror", "mirror_locked"])
+@pytest.mark.parametrize(
+    ("broken", "reason"),
+    [
+        ("bucket", "ledger_unavailable"),
+        ("ledger", "ledger_unavailable"),
+        ("ledger_locked", "ledger_busy"),
+        ("mirror", "mirror_io_error"),
+        ("mirror_locked", "mirror_lock_timeout"),
+    ],
+)
 def test_parallel_cost_controls_unavailable_blocks_call(
     monkeypatch,
     tmp_path,
     broken,
+    reason,
     fail_if_blocked,
 ):
     import fcntl
     import os
+    import sqlite3
 
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("PARALLEL_API_KEY", "test-parallel-key")
@@ -2036,10 +2047,26 @@ def test_parallel_cost_controls_unavailable_blocks_call(
             raise CostStoreUnavailable()
 
     holder = None
+    db_holder = None
     if broken == "bucket":
         monkeypatch.setattr(module, "TokenBucket", Broken)
     elif broken == "ledger":
         monkeypatch.setattr(module, "CostLedger", Broken)
+    elif broken == "ledger_locked":
+        # Another writer holds the cost.db write lock past the busy timeout,
+        # shortened here from the 10 s default for the reservation only.
+        real_connect = cost._connect
+
+        def short_busy_connect(path, *, timeout_seconds=0.05, deadline_monotonic=None):
+            return real_connect(
+                path,
+                timeout_seconds=timeout_seconds,
+                deadline_monotonic=deadline_monotonic,
+            )
+
+        db_holder = sqlite3.connect(state_dir() / "cost.db", isolation_level=None)
+        db_holder.execute("BEGIN IMMEDIATE")
+        monkeypatch.setattr(cost, "_connect", short_busy_connect)
     elif broken == "mirror":
         # A directory where the audit mirror belongs makes the durable
         # append fail with a real OSError after the row is inserted.
@@ -2065,9 +2092,13 @@ def test_parallel_cost_controls_unavailable_blocks_call(
     finally:
         if holder is not None:
             os.close(holder)
+        if db_holder is not None:
+            db_holder.execute("ROLLBACK")
+            db_holder.close()
 
     assert result["status"] == "tool_setup_failed"
     assert result["error"]["code"] == "parallel_cost_controls_unavailable"
+    assert result["error"]["reason"] == reason
     assert _cost_rows() == []
     assert _parallel_bucket_row() == (10.0, FROZEN_NOW)
 

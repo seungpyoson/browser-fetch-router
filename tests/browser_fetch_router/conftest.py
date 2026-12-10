@@ -45,8 +45,11 @@ def fail_if_blocked():
 
     @contextmanager
     def guard(seconds: int = 5):
-        if seconds <= 0:
-            raise ValueError("fail_if_blocked needs a positive number of seconds")
+        # signal.alarm takes whole seconds; bool is an int but never meant.
+        if isinstance(seconds, bool) or not isinstance(seconds, int) or seconds <= 0:
+            raise ValueError(
+                f"fail_if_blocked needs a positive whole number of seconds, got {seconds!r}"
+            )
         if signal.getitimer(signal.ITIMER_REAL)[0] > 0:
             raise RuntimeError("fail_if_blocked cannot run inside another SIGALRM timer")
 
@@ -54,8 +57,8 @@ def fail_if_blocked():
             raise AssertionError(f"call blocked for more than {seconds}s")
 
         previous = signal.signal(signal.SIGALRM, _blocked)
-        signal.alarm(seconds)
         try:
+            signal.alarm(seconds)
             yield
         finally:
             signal.alarm(0)

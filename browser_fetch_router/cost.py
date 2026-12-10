@@ -80,6 +80,40 @@ class CostStoreUnavailable(RuntimeError):
         super().__init__("cost_store_unavailable")
 
 
+# Why a paid call's cost controls could not be checked. The first two are
+# transient (another writer holds a lock: retry later); the last two need
+# the local state repaired.
+CostControlsFailureReason = Literal[
+    "mirror_lock_timeout",
+    "ledger_busy",
+    "mirror_io_error",
+    "ledger_unavailable",
+]
+
+
+def cost_controls_failure_reason(exc: BaseException) -> CostControlsFailureReason:
+    """Name why opening the cost store or recording a reservation failed.
+
+    Takes what `CostLedger` / `TokenBucket` construction and
+    `CostLedger.reserve` / `reserve_metered` raise when the store is
+    unusable: `CostStoreUnavailable`, `sqlite3.Error` or `OSError`.
+    Construction wraps its own OS errors in `CostStoreUnavailable`, so an
+    `OSError` here comes from the `cost.jsonl` mirror. Any other exception
+    has no reason and raises TypeError. Only the exception type and code are
+    read; its message, which may hold paths, is not."""
+    if isinstance(exc, CostStoreUnavailable):
+        return "ledger_unavailable"
+    if isinstance(exc, sqlite3.Error):
+        return "ledger_busy" if _is_retryable_sqlite_error(exc) else "ledger_unavailable"
+    if isinstance(exc, TimeoutError) and exc.args == ("append_lock_timeout",):
+        return "mirror_lock_timeout"
+    if isinstance(exc, OSError):
+        return "mirror_io_error"
+    raise TypeError(
+        f"no cost-controls failure reason for {type(exc).__name__}"
+    ) from exc
+
+
 @dataclass(frozen=True)
 class MeteredReservation:
     """Outcome of `CostLedger.reserve_metered`. `audit_id` is set only when

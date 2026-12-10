@@ -8,7 +8,12 @@ from decimal import Decimal, InvalidOperation
 from math import isfinite
 from typing import Any
 
-from browser_fetch_router.cost import CostLedger, CostStoreUnavailable
+from browser_fetch_router.cost import (
+    CostControlsFailureReason,
+    CostLedger,
+    CostStoreUnavailable,
+    cost_controls_failure_reason,
+)
 from browser_fetch_router.env_allowlist import provider_env
 from browser_fetch_router.paths import state_dir
 from browser_fetch_router.schema import envelope
@@ -319,7 +324,11 @@ def _hosted_limits(max_cost_usd: float) -> tuple[float, float, dict[str, Any] | 
     return cost_cap, daily_cap, None
 
 
-def _hosted_cost_controls_unavailable(provider: str, session_id: str) -> dict[str, Any]:
+def _hosted_cost_controls_unavailable(
+    provider: str,
+    session_id: str,
+    reason: CostControlsFailureReason,
+) -> dict[str, Any]:
     return envelope(
         command="interactive-browser",
         status="tool_setup_failed",
@@ -328,7 +337,7 @@ def _hosted_cost_controls_unavailable(provider: str, session_id: str) -> dict[st
             "code": "hosted_cost_controls_unavailable",
             "message": "Hosted browser cost ledger is unavailable; no paid call was made.",
         },
-        evidence={"provider": provider, "session_id": session_id},
+        evidence={"provider": provider, "session_id": session_id, "reason": reason},
     )
 
 
@@ -338,8 +347,9 @@ def _reserve_hosted_or_error(
     session_id: str,
     cost_cap: float,
     daily_cap: float,
-) -> tuple[CostLedger | None, str | bool, dict[str, Any] | None]:
-    """Reserve the hosted call's cost, or return the envelope that stops it.
+) -> tuple[CostLedger, str] | dict[str, Any]:
+    """Reserve the hosted call's cost: `(ledger, audit_id)`, or the
+    envelope that stops the call.
 
     Fails closed: if the ledger cannot be opened or the reservation cannot
     be recorded (including a `cost.jsonl` mirror lock that is not freed in
@@ -354,11 +364,13 @@ def _reserve_hosted_or_error(
             request_cap=cost_cap,
             daily_cap=daily_cap,
         )
-    except (CostStoreUnavailable, sqlite3.Error, OSError):
-        return None, False, _hosted_cost_controls_unavailable(provider, session_id)
-    if reservation:
-        return ledger, reservation, None
-    return ledger, reservation, _cost_cap_exceeded(
+    except (CostStoreUnavailable, sqlite3.Error, OSError) as exc:
+        return _hosted_cost_controls_unavailable(
+            provider, session_id, cost_controls_failure_reason(exc)
+        )
+    if isinstance(reservation, str):
+        return ledger, reservation
+    return _cost_cap_exceeded(
         provider=provider,
         session_id=session_id,
         max_cost_usd=cost_cap,
@@ -466,14 +478,15 @@ def _run_browserbase(
     if limit_error:
         return limit_error
     session_id = current_session_id()
-    ledger, reservation, reserve_error = _reserve_hosted_or_error(
+    reserved = _reserve_hosted_or_error(
         provider="browserbase",
         session_id=session_id,
         cost_cap=cost_cap,
         daily_cap=daily_cap,
     )
-    if reserve_error:
-        return reserve_error
+    if isinstance(reserved, dict):
+        return reserved
+    ledger, reservation = reserved
     try:
         browserbase_stagehand = importlib.import_module(
             "browser_fetch_router.providers.browserbase_stagehand"
@@ -529,14 +542,15 @@ def _run_cloud(
     if limit_error:
         return limit_error
     session_id = current_session_id()
-    ledger, reservation, reserve_error = _reserve_hosted_or_error(
+    reserved = _reserve_hosted_or_error(
         provider="browser-use-cloud",
         session_id=session_id,
         cost_cap=cost_cap,
         daily_cap=daily_cap,
     )
-    if reserve_error:
-        return reserve_error
+    if isinstance(reserved, dict):
+        return reserved
+    ledger, reservation = reserved
     try:
         from browser_fetch_router.providers import browser_use_cloud
 

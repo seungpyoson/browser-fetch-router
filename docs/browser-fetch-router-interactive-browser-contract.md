@@ -43,6 +43,16 @@ Browserbase runs keep the conservative preflight reservation equal to
 If that reservation cannot be recorded (the cost ledger cannot be opened, or
 its `cost.jsonl` audit mirror cannot be written or locked in time), no hosted
 call is made: `tool_setup_failed / hosted_cost_controls_unavailable`.
+`evidence.reason` says why:
+
+- `mirror_lock_timeout`: another writer held the `cost.jsonl` lock for more
+  than about 2 seconds. Retry later.
+- `ledger_busy`: another writer held the `cost.db` write lock past its busy
+  timeout. Retry later.
+- `mirror_io_error`: `cost.jsonl` could not be written. Repair the state
+  directory.
+- `ledger_unavailable`: `cost.db` could not be opened, read or written.
+  Repair the state directory.
 
 Secrets must come from documented environment variables or the user's local key
 registry. They must not be stored in docs, adapters, tests, or plugin files.

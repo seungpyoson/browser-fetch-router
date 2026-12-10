@@ -864,3 +864,51 @@ def test_mirror_lock_wait_is_bounded_while_cost_db_is_locked(
 
     assert _reserve_metered(ledger, bucket).status == "reserved"
     assert _rows(db_path) == ([("s1", "parallel", 0.001)], (7.0, 100.0))
+
+
+def _real_busy_error(tmp_path) -> sqlite3.OperationalError:
+    db_path = tmp_path / "busy.db"
+    holder = sqlite3.connect(db_path, isolation_level=None)
+    waiter = sqlite3.connect(db_path, timeout=0, isolation_level=None)
+    try:
+        holder.execute("BEGIN IMMEDIATE")
+        with pytest.raises(sqlite3.OperationalError) as caught:
+            waiter.execute("BEGIN IMMEDIATE")
+        return caught.value
+    finally:
+        holder.execute("ROLLBACK")
+        holder.close()
+        waiter.close()
+
+
+def test_cost_controls_failure_reason_names_each_cause(tmp_path):
+    from browser_fetch_router.cost import (
+        CostStoreUnavailable,
+        cost_controls_failure_reason,
+    )
+
+    assert cost_controls_failure_reason(CostStoreUnavailable()) == "ledger_unavailable"
+    assert cost_controls_failure_reason(_real_busy_error(tmp_path)) == "ledger_busy"
+    # A sqlite error that is not BUSY or LOCKED needs repair, not a retry.
+    assert (
+        cost_controls_failure_reason(sqlite3.DatabaseError("file is not a database"))
+        == "ledger_unavailable"
+    )
+    assert (
+        cost_controls_failure_reason(TimeoutError("append_lock_timeout"))
+        == "mirror_lock_timeout"
+    )
+    # Only the mirror's own lock code is a lock timeout; the message of
+    # any other OSError (which may hold a path) is not read.
+    assert cost_controls_failure_reason(TimeoutError("other")) == "mirror_io_error"
+    assert (
+        cost_controls_failure_reason(IsADirectoryError(21, "Is a directory", "/x/cost.jsonl"))
+        == "mirror_io_error"
+    )
+
+
+def test_cost_controls_failure_reason_rejects_unknown_causes():
+    from browser_fetch_router.cost import cost_controls_failure_reason
+
+    with pytest.raises(TypeError, match="ValueError"):
+        cost_controls_failure_reason(ValueError("bad cap"))

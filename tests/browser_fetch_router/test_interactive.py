@@ -1027,7 +1027,15 @@ def test_cloud_failed_provider_result_still_enforces_reported_overrun(tmp_path, 
     assert ledger.is_paid_disabled("bfr-cloud-failed-overrun")
 
 
-@pytest.mark.parametrize("broken", ["mirror_locked", "mirror", "ledger"])
+@pytest.mark.parametrize(
+    ("broken", "reason"),
+    [
+        ("mirror_locked", "mirror_lock_timeout"),
+        ("ledger_locked", "ledger_busy"),
+        ("mirror", "mirror_io_error"),
+        ("ledger", "ledger_unavailable"),
+    ],
+)
 @pytest.mark.parametrize("provider", ["browserbase", "cloud"])
 def test_hosted_cost_controls_unavailable_blocks_dispatch(
     tmp_path,
@@ -1035,6 +1043,7 @@ def test_hosted_cost_controls_unavailable_blocks_dispatch(
     fail_if_blocked,
     provider,
     broken,
+    reason,
 ):
     import fcntl
     import os
@@ -1064,7 +1073,24 @@ def test_hosted_cost_controls_unavailable_blocks_dispatch(
 
     mirror = state_dir() / "cost.jsonl"
     holder = None
-    if broken == "mirror_locked":
+    db_holder = None
+    if broken == "ledger_locked":
+        # Another writer holds the cost.db write lock past the busy timeout,
+        # shortened here from the 10 s default for the reservation only.
+        real_connect = cost._connect
+
+        def short_busy_connect(path, *, timeout_seconds=0.05, deadline_monotonic=None):
+            return real_connect(
+                path,
+                timeout_seconds=timeout_seconds,
+                deadline_monotonic=deadline_monotonic,
+            )
+
+        cost.CostLedger(state_dir() / "cost.db")
+        db_holder = sqlite3.connect(state_dir() / "cost.db", isolation_level=None)
+        db_holder.execute("BEGIN IMMEDIATE")
+        monkeypatch.setattr(cost, "_connect", short_busy_connect)
+    elif broken == "mirror_locked":
         # Another writer holds the cost.jsonl flock past the bounded wait.
         # flock conflicts between separate open file descriptions, so a
         # second fd in this process stands in for it.
@@ -1094,6 +1120,9 @@ def test_hosted_cost_controls_unavailable_blocks_dispatch(
     finally:
         if holder is not None:
             os.close(holder)
+        if db_holder is not None:
+            db_holder.execute("ROLLBACK")
+            db_holder.close()
 
     expected_provider = "browserbase" if provider == "browserbase" else "browser-use-cloud"
     assert result["status"] == "tool_setup_failed"
@@ -1101,6 +1130,7 @@ def test_hosted_cost_controls_unavailable_blocks_dispatch(
     assert result["evidence"] == {
         "provider": expected_provider,
         "session_id": "bfr-hosted-broken",
+        "reason": reason,
     }
     assert calls == []
     db_path = state_dir() / "cost.db"
