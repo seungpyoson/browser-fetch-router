@@ -47,15 +47,28 @@ def current_session_id(*, optional: bool = False) -> str | None:
         return validate_session_id(value)
     if optional:
         return None
-    generated = f"bfr-{uuid.uuid4()}"
+    generated = new_session_id()
+    _GENERATED_SESSION_IDS.add(generated)
+    os.environ["BFR_SESSION_ID"] = generated
+    return generated
+
+
+def new_session_id() -> str:
+    """A fresh `bfr-<uuid4>` session id, checked against the grammar.
+
+    It is not recorded as generated, so `is_caller_session_id` accepts it.
+    Only a caller that owns a whole task mints one with this and passes it
+    to every call in that task (the acceptance run does). Within one CLI
+    process, `current_session_id` records what it generates."""
+    from browser_fetch_router.lifecycle import validate_session_id
+
+    minted = f"bfr-{uuid.uuid4()}"
     # Sanity: the generated form must satisfy the grammar. If it
     # doesn't, that's a coding bug in this function (e.g., somebody
     # changed the prefix to something with a colon). Validate so
     # the bug surfaces here rather than at the next consumer.
-    validate_session_id(generated)
-    _GENERATED_SESSION_IDS.add(generated)
-    os.environ["BFR_SESSION_ID"] = generated
-    return generated
+    validate_session_id(minted)
+    return minted
 
 
 def is_caller_session_id(session_id: str | None) -> bool:
