@@ -36,6 +36,7 @@ not caught by this approach anyway).
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import stat
@@ -463,14 +464,15 @@ def test_invariant_f_backup_on_corruption(store, isolated_home):
 # Invariant I — regular file only (append logs)
 # ============================================================
 #
-# An append log is opened without blocking and without following a
-# symlink, and written only if it is a regular file. A FIFO with no
-# reader used to block the open forever; the cost mirror is written
-# while the cost.db write lock is held, so that stalled every other
-# cost-store writer.
+# An append log is opened without blocking and written only if it is a
+# regular file. A FIFO with no reader used to block the open forever; the
+# cost mirror is written while the cost.db write lock is held, so that
+# stalled every other cost-store writer. A symlink is followed: to a
+# regular file it is written through (logs pointed elsewhere for
+# shipping), to a FIFO it is refused like the FIFO.
 
 
-@pytest.mark.parametrize("shape", ["fifo", "symlink"])
+@pytest.mark.parametrize("shape", ["fifo", "symlink_to_fifo"])
 @pytest.mark.parametrize("store", APPEND_LOGS, ids=lambda s: s["name"])
 def test_invariant_i_append_log_refuses_non_regular_file(
     store,
@@ -480,23 +482,40 @@ def test_invariant_i_append_log_refuses_non_regular_file(
 ):
     path = store["path"]()
     path.parent.mkdir(parents=True, exist_ok=True)
-    target = isolated_home / "elsewhere.jsonl"
-    if shape == "fifo":
-        os.mkfifo(path, 0o600)
-    else:
-        target.write_bytes(b"")
-        path.symlink_to(target)
+    fifo = path
+    if shape == "symlink_to_fifo":
+        fifo = isolated_home / "elsewhere.fifo"
+        path.symlink_to(fifo)
+    os.mkfifo(fifo, 0o600)
 
     started = time.monotonic()
     with fail_if_blocked(2), pytest.raises(OSError):
         store["writer"]()
 
     assert time.monotonic() - started < 1.0
-    if shape == "symlink":
-        assert target.read_bytes() == b"", (
-            f"{store['name']!r} wrote through a symlink — see "
-            "persistence-contract invariant I."
-        )
+
+
+@pytest.mark.parametrize("store", APPEND_LOGS, ids=lambda s: s["name"])
+def test_invariant_i_append_log_writes_through_symlink_to_regular_file(
+    store,
+    isolated_home,
+):
+    path = store["path"]()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    target = isolated_home / "shipped" / f"{store['name']}.jsonl"
+    target.parent.mkdir()
+    target.write_bytes(b"")
+    path.symlink_to(target)
+
+    store["writer"]()
+
+    lines = target.read_bytes().splitlines()
+    assert len(lines) == 1, (
+        f"{store['name']!r} did not write through a symlink to a regular "
+        "file — see persistence-contract invariant I."
+    )
+    json.loads(lines[0])
+    assert path.is_symlink()
 
 
 # ============================================================

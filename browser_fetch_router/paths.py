@@ -292,9 +292,11 @@ def append_durable_line(
          operator-managed permissions intentionally widened (e.g.,
          a logging-group setup).
 
-      I. Regular file only — the open never blocks and never follows a
-         symlink at `path`; a FIFO, device, socket, directory or symlink
-         there raises `OSError` at once and nothing is written.
+      I. Regular file only — the open never blocks, and only a regular
+         file is written. A symlink at `path` is followed: one to a
+         regular file is written through, one to anything else is
+         refused like that thing. A FIFO, device, socket or directory
+         raises `OSError` at once and nothing is written.
 
     The line bytes MUST end with `\\n`. Caller's responsibility to
     encode and terminate; the helper does not append separators.
@@ -321,12 +323,14 @@ def append_durable_line(
     # Invariant I. A blocking open of a FIFO for writing waits for a reader,
     # possibly forever, before the bounded flock wait even starts, while
     # the caller may hold a lock other processes wait on. O_NONBLOCK makes
-    # that open fail at once (ENXIO when nothing reads); O_NOFOLLOW refuses
-    # a symlink in place of the log. The fstat check then refuses anything
-    # else that is not a regular file (a FIFO with a reader, a device).
+    # that open fail at once (ENXIO when nothing reads). The fstat check
+    # then refuses anything else that is not a regular file (a FIFO with a
+    # reader, a device). A symlink is followed, as users point logs at
+    # other files (e.g. for log shipping); what it points to gets the same
+    # two checks, so a symlink to a FIFO is refused just as quickly.
     fd = os.open(
         path,
-        os.O_CREAT | os.O_APPEND | os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW,
+        os.O_CREAT | os.O_APPEND | os.O_WRONLY | os.O_NONBLOCK,
         mode,
     )
     locked = False

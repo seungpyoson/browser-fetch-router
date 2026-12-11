@@ -63,7 +63,7 @@ column shows which shapes the invariant applies to.
 | **F** | Backup-on-corruption — corrupt or wrong-shape data (top-level OR nested-record-shape) is renamed to `<name>.corrupt-<UTC-stamp>` for forensic recovery via the `paths.backup_corrupt_file` SSOT | r9 + r14 (top-level); round-17 Class G (nested cache record) | ✅ | n/a | n/a |
 | **G** | Schema versioning (optional) — readers reject obsolete schemas cleanly | round-3 cache schema bump | optional | optional | ✅ |
 | **H** | Bounded growth (operator concern) — files do not grow without bound; rotation is operator-managed unless a TTL applies | exhausted disks lock the user out | TTL (cache); known unbounded (approvals, registry) | known unbounded; rotate externally | DELETE policy |
-| **I** | Regular file only — an append log is opened without blocking (`O_NONBLOCK`) and without following a symlink (`O_NOFOLLOW`), then written only if `fstat` shows a regular file; a FIFO, device, socket, directory or symlink at the path fails the write at once with `OSError` | a FIFO with no reader blocked the open forever, while the reservation held the `cost.db` write lock | n/a | ✅ | n/a |
+| **I** | Regular file only — an append log is opened without blocking (`O_NONBLOCK`), then written only if `fstat` shows a regular file; a FIFO, device, socket or directory at the path fails the write at once with `OSError`. A symlink is followed: to a regular file it is written through (e.g. a log pointed elsewhere for shipping), to anything else it fails like its target | a FIFO with no reader blocked the open forever, while the reservation held the `cost.db` write lock | n/a | ✅ | n/a |
 
 ## Store inventory
 
