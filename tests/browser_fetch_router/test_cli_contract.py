@@ -238,7 +238,23 @@ def test_paid_help_and_schema_name_the_callers_session_id():
         assert phrase in flat(interactive_help.stdout)
         assert phrase in flags["interactive-browser"]["description"]
         assert phrase in flags["interactive-browser"]["properties"]["--provider"]["description"]
-    # The --provider help names it for both providers too.
+    # The --provider help names the key, the flag and the session id for both
+    # providers too. Read its help string from the parser: argparse wraps the
+    # printed help at hyphens, splitting "--allow-hosted-browser".
+    import argparse
+
+    from browser_fetch_router.cli import build_parser
+
+    subparsers = next(
+        action for action in build_parser()._actions
+        if isinstance(action, argparse._SubParsersAction)
+    )
+    provider = next(
+        action for action in subparsers.choices["interactive-browser"]._actions
+        if "--provider" in action.option_strings
+    )
+    for phrase in hosted:
+        assert phrase in flat(provider.help), phrase
     assert flat(interactive_help.stdout).count("BFR_SESSION_ID") == 4
 
 
