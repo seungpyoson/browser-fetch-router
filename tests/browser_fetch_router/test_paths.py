@@ -194,3 +194,51 @@ def test_append_durable_line_lock_timeout_writes_nothing(tmp_path, fail_if_block
 
     append_durable_line(path, b"second\n", lock_timeout_seconds=0.05)
     assert path.read_bytes() == b"first\nsecond\n"
+
+
+@pytest.mark.parametrize(
+    "shape",
+    ["fifo", "fifo_with_reader", "symlink_to_fifo", "symlink_to_fifo_with_reader"],
+)
+def test_append_durable_line_refuses_non_regular_files(tmp_path, fail_if_blocked, shape):
+    """Invariant I: the open never blocks on, or writes to, anything but a
+    regular file, directly or through a symlink. A FIFO with no reader used
+    to block the open forever, before any lock timeout applied."""
+    path = tmp_path / "log.jsonl"
+    fifo = path
+    if shape.startswith("symlink_to_"):
+        fifo = tmp_path / "elsewhere.fifo"
+        path.symlink_to(fifo)
+    os.mkfifo(fifo, 0o600)
+    reader = None
+    if shape.endswith("_with_reader"):
+        reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        started = time.monotonic()
+        with fail_if_blocked(2), pytest.raises(OSError):
+            append_durable_line(path, b"second\n", lock_timeout_seconds=0.05)
+        assert time.monotonic() - started < 1.0
+        if reader is not None:
+            # Nothing reached the pipe; with no writer left, it reads EOF.
+            assert os.read(reader, 64) == b""
+    finally:
+        if reader is not None:
+            os.close(reader)
+    if shape.startswith("symlink_to_"):
+        assert path.is_symlink()
+
+
+def test_append_durable_line_writes_through_symlink_to_regular_file(tmp_path):
+    """Invariant I follows a symlink to a regular file: a log the user has
+    pointed elsewhere (e.g. for log shipping) keeps receiving lines, as it
+    did before the open refused symlinks."""
+    path = tmp_path / "log.jsonl"
+    target = tmp_path / "shipped" / "log.jsonl"
+    target.parent.mkdir()
+    target.write_bytes(b"first\n")
+    path.symlink_to(target)
+
+    append_durable_line(path, b"second\n", lock_timeout_seconds=0.05)
+
+    assert target.read_bytes() == b"first\nsecond\n"
+    assert path.is_symlink()

@@ -1,8 +1,10 @@
+import decimal
 import multiprocessing
 import sqlite3
 import stat
 import time
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -475,7 +477,10 @@ def test_cost_store_initialization_uses_static_unavailable_error(
         db_path.mkdir()
 
     started = time.monotonic()
-    with pytest.raises(cost.CostStoreUnavailable, match=r"\Acost_store_unavailable\Z"):
+    with pytest.raises(
+        cost.CostStoreUnavailable,
+        match=r"\Acost_store_unavailable\Z",
+    ) as caught:
         cost.TokenBucket(
             db_path,
             "jina-reader-auth",
@@ -483,6 +488,7 @@ def test_cost_store_initialization_uses_static_unavailable_error(
             refill_seconds=60,
         )
     assert time.monotonic() - started < 10.5
+    assert caught.value.reason == "ledger_unavailable"
 
 
 def test_cost_store_initializer_fails_if_combined_stages_exceed_deadline(
@@ -537,8 +543,12 @@ def test_token_bucket_storage_failures_use_static_unavailable_error(
     )
     db_path.write_bytes(b"not a sqlite database")
 
-    with pytest.raises(cost.CostStoreUnavailable, match=r"\Acost_store_unavailable\Z"):
+    with pytest.raises(
+        cost.CostStoreUnavailable,
+        match=r"\Acost_store_unavailable\Z",
+    ) as caught:
         getattr(bucket, operation)(now=100.0)
+    assert caught.value.reason == "ledger_unavailable"
 
 
 @pytest.mark.parametrize("operation", ["consume", "retry_after_seconds"])
@@ -590,8 +600,12 @@ def test_token_bucket_rejects_invalid_logical_rows(
         refill_seconds=60,
     )
 
-    with pytest.raises(cost.CostStoreUnavailable, match=r"\Acost_store_unavailable\Z"):
+    with pytest.raises(
+        cost.CostStoreUnavailable,
+        match=r"\Acost_store_unavailable\Z",
+    ) as caught:
         getattr(bucket, operation)(now=100.0)
+    assert caught.value.reason == "ledger_unavailable"
 
 
 def test_jina_auth_bucket_shares_state_and_refills_continuously(tmp_path):
@@ -864,3 +878,618 @@ def test_mirror_lock_wait_is_bounded_while_cost_db_is_locked(
 
     assert _reserve_metered(ledger, bucket).status == "reserved"
     assert _rows(db_path) == ([("s1", "parallel", 0.001)], (7.0, 100.0))
+
+
+def _real_busy_error(tmp_path) -> sqlite3.OperationalError:
+    db_path = tmp_path / "busy.db"
+    holder = sqlite3.connect(db_path, isolation_level=None)
+    waiter = sqlite3.connect(db_path, timeout=0, isolation_level=None)
+    try:
+        holder.execute("BEGIN IMMEDIATE")
+        with pytest.raises(sqlite3.OperationalError) as caught:
+            waiter.execute("BEGIN IMMEDIATE")
+        return caught.value
+    finally:
+        holder.execute("ROLLBACK")
+        holder.close()
+        waiter.close()
+
+
+def test_cost_controls_failure_reason_names_each_cause(tmp_path):
+    from browser_fetch_router.cost import (
+        CostStoreUnavailable,
+        cost_controls_failure_reason,
+    )
+    from browser_fetch_router.paths import AppendLockTimeout
+
+    # CostStoreUnavailable carries its own reason.
+    assert (
+        cost_controls_failure_reason(CostStoreUnavailable("ledger_unavailable"))
+        == "ledger_unavailable"
+    )
+    assert cost_controls_failure_reason(CostStoreUnavailable("ledger_busy")) == "ledger_busy"
+    assert cost_controls_failure_reason(_real_busy_error(tmp_path)) == "ledger_busy"
+    # A sqlite error that is not BUSY or LOCKED needs repair, not a retry.
+    assert (
+        cost_controls_failure_reason(sqlite3.DatabaseError("file is not a database"))
+        == "ledger_unavailable"
+    )
+    assert cost_controls_failure_reason(AppendLockTimeout()) == "mirror_lock_timeout"
+    # Only the mirror lock's own exception type is a lock timeout; the
+    # message of any other OSError (which may hold a path) is not read,
+    # even when it matches.
+    assert (
+        cost_controls_failure_reason(TimeoutError("append_lock_timeout"))
+        == "mirror_io_error"
+    )
+    assert cost_controls_failure_reason(TimeoutError("other")) == "mirror_io_error"
+    assert (
+        cost_controls_failure_reason(IsADirectoryError(21, "Is a directory", "/x/cost.jsonl"))
+        == "mirror_io_error"
+    )
+
+
+def test_cost_controls_failure_reason_rejects_unknown_causes():
+    from browser_fetch_router.cost import cost_controls_failure_reason
+
+    with pytest.raises(TypeError, match="ValueError"):
+        cost_controls_failure_reason(ValueError("bad cap"))
+
+
+# --- Clock reads happen under the cost.db write lock -------------------------
+
+_BEFORE_MIDNIGHT = datetime(2027, 1, 15, 23, 59, 59, 900_000, tzinfo=UTC).timestamp()
+_AFTER_MIDNIGHT = datetime(2027, 1, 16, 0, 0, 0, 100_000, tzinfo=UTC).timestamp()
+
+
+class _WallClock:
+    """Stands in for the `time` module inside cost.py: wall-clock reads
+    return `now`; everything else (monotonic deadlines, sleep) is real."""
+
+    def __init__(self, now):
+        self.now = now
+
+    def time(self):
+        return self.now
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+class _LockCrossesMidnight:
+    """A cost.db connection whose BEGIN IMMEDIATE returns after midnight:
+    the wait for the write lock crossed into the next UTC day."""
+
+    def __init__(self, conn, clock):
+        self._conn = conn
+        self._clock = clock
+
+    def execute(self, sql, *params):
+        cursor = self._conn.execute(sql, *params)
+        if sql == "BEGIN IMMEDIATE":
+            self._clock.now = _AFTER_MIDNIGHT
+        return cursor
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+def _set_cost_wall_clock(monkeypatch, now):
+    """Make cost.py's wall clock, both `time.time()` and `datetime.now`,
+    read the returned clock's `now`."""
+    from browser_fetch_router import cost
+
+    clock = _WallClock(now)
+
+    class ClockDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromtimestamp(clock.now, tz)
+
+    monkeypatch.setattr(cost, "time", clock)
+    monkeypatch.setattr(cost, "datetime", ClockDatetime)
+    return clock
+
+
+def _cross_midnight_on_lock(monkeypatch):
+    """Make cost.py's wall clock read 23:59:59.9 UTC until a cost.db write
+    lock is taken and 00:00:00.1 the next day from then on. Construct
+    stores before calling this."""
+    from browser_fetch_router import cost
+
+    clock = _set_cost_wall_clock(monkeypatch, _BEFORE_MIDNIGHT)
+    real_connect = cost._connect
+
+    @contextmanager
+    def connect(path, **kwargs):
+        with real_connect(path, **kwargs) as conn:
+            yield _LockCrossesMidnight(conn, clock)
+
+    monkeypatch.setattr(cost, "_connect", connect)
+
+
+def _seed_cost_row(db_path, *, session_id, day, amount):
+    from contextlib import closing
+
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO costs(audit_id, session_id, day, provider, estimated_cost_usd, created_at) "
+            "VALUES (?, ?, ?, 'parallel', ?, ?)",
+            (f"seed-{session_id}-{day}", session_id, day, amount, f"{day}T12:00:00+00:00"),
+        )
+
+
+@pytest.mark.parametrize("metered", [True, False], ids=["reserve_metered", "reserve"])
+@pytest.mark.parametrize(
+    ("full_day", "expected"),
+    [("2027-01-15", "reserved"), ("2027-01-16", "cost_cap_exceeded")],
+    ids=["previous-day-full", "new-day-full"],
+)
+def test_reservation_checks_and_charges_the_day_the_lock_is_taken(
+    tmp_path,
+    monkeypatch,
+    metered,
+    full_day,
+    expected,
+):
+    """Finding: the UTC day was read before BEGIN IMMEDIATE. A lock wait
+    across midnight then checked and charged the previous day's budget."""
+    import json
+    from contextlib import closing
+
+    db_path, ledger, bucket = _metered_store(tmp_path)
+    # Another session already spent the whole daily cap on `full_day`.
+    _seed_cost_row(db_path, session_id="other", day=full_day, amount=0.001)
+    _cross_midnight_on_lock(monkeypatch)
+
+    caps = {"request_cap": 0.001, "session_cap": 0.05, "daily_cap": 0.001}
+    if metered:
+        outcome = _reserve_metered(ledger, bucket, "s1", now=None, **caps).status
+    else:
+        reserved = ledger.reserve("s1", "parallel", 0.001, **caps)
+        outcome = "reserved" if reserved else "cost_cap_exceeded"
+
+    assert outcome == expected
+    with closing(sqlite3.connect(db_path)) as conn:
+        rows = conn.execute(
+            "SELECT day, created_at FROM costs WHERE session_id = 's1'"
+        ).fetchall()
+        bucket_row = conn.execute(
+            "SELECT updated_at FROM token_buckets WHERE provider = 'parallel'"
+        ).fetchone()
+    if expected == "reserved":
+        assert rows == [("2027-01-16", "2027-01-16T00:00:00.100000+00:00")]
+        mirrored = json.loads(ledger.mirror_path.read_text().splitlines()[-1])
+        assert (mirrored["day"], mirrored["ts"]) == (
+            "2027-01-16",
+            "2027-01-16T00:00:00.100000+00:00",
+        )
+        if metered:
+            assert bucket_row == (_AFTER_MIDNIGHT,)
+    else:
+        assert rows == []
+
+
+@pytest.mark.parametrize("operation", ["consume", "retry_after_seconds"])
+def test_token_bucket_reads_the_clock_after_taking_the_lock(
+    tmp_path,
+    monkeypatch,
+    operation,
+):
+    from contextlib import closing
+
+    from browser_fetch_router.cost import TokenBucket
+
+    db_path = tmp_path / "cost.db"
+    bucket = TokenBucket(db_path, "parallel", capacity=10, refill_seconds=60)
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO token_buckets(provider, tokens, updated_at) VALUES ('parallel', 0.0, ?)",
+            (_BEFORE_MIDNIGHT,),
+        )
+    _cross_midnight_on_lock(monkeypatch)
+
+    result = getattr(bucket, operation)()
+
+    # The 0.2 s spent waiting for the lock refills 0.2 * 10 / 60 tokens,
+    # leaving 29/30 of a token (5.8 s) to wait for.
+    if operation == "consume":
+        assert result is False
+    else:
+        assert result == pytest.approx(5.8)
+    with closing(sqlite3.connect(db_path)) as conn:
+        tokens, updated_at = conn.execute(
+            "SELECT tokens, updated_at FROM token_buckets WHERE provider = 'parallel'"
+        ).fetchone()
+    assert updated_at == _AFTER_MIDNIGHT
+    assert tokens == pytest.approx(0.2 * 10 / 60)
+
+
+def test_circuit_breaker_opens_from_the_time_the_lock_is_taken(tmp_path, monkeypatch):
+    from contextlib import closing
+
+    from browser_fetch_router.cost import CIRCUIT_BREAKER_OPEN_SECONDS, CircuitBreaker
+
+    db_path = tmp_path / "cost.db"
+    breaker = CircuitBreaker(db_path, "s1", "parallel")
+    # Two failures already recorded; the next one opens the breaker.
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO circuit_breakers(session_id, provider, consecutive_failures, opened_until) "
+            "VALUES ('s1', 'parallel', 2, NULL)"
+        )
+    _cross_midnight_on_lock(monkeypatch)
+
+    assert breaker.record_failure() is True
+    with closing(sqlite3.connect(db_path)) as conn:
+        (opened_until,) = conn.execute(
+            "SELECT opened_until FROM circuit_breakers WHERE session_id = 's1'"
+        ).fetchone()
+    assert opened_until == _AFTER_MIDNIGHT + CIRCUIT_BREAKER_OPEN_SECONDS
+
+
+# --- Ledger amounts are validated when caps read them ------------------------
+
+_LEDGER_DAY = "2027-01-16"
+
+
+def _ledger_with_amount(tmp_path, monkeypatch, *, session_id, day, provider, amount):
+    """A metered store whose costs table holds one row with `amount`.
+
+    The table is created first without NOT NULL, as an older or damaged
+    store could be, so NULL can be stored too. cost.py's clock reads
+    `_LEDGER_DAY`."""
+    from contextlib import closing
+
+    db_path = tmp_path / "cost.db"
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute(
+            "CREATE TABLE costs (audit_id TEXT PRIMARY KEY, session_id TEXT, day TEXT, "
+            "provider TEXT, estimated_cost_usd REAL, created_at TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO costs VALUES ('bad-row', ?, ?, ?, ?, '2027-01-16T00:00:00+00:00')",
+            (session_id, day, provider, amount),
+        )
+    db_path, ledger, bucket = _metered_store(tmp_path)
+    assert bucket.consume(now=100.0)
+    _set_cost_wall_clock(monkeypatch, _AFTER_MIDNIGHT)
+    return db_path, ledger, bucket
+
+
+@pytest.mark.parametrize("metered", [True, False], ids=["reserve_metered", "reserve"])
+@pytest.mark.parametrize("scope", ["session", "day"])
+@pytest.mark.parametrize(
+    "bad_amount",
+    ["not-a-number", None, b"\x00", -0.001, float("inf")],
+    ids=["text", "null", "blob", "negative", "infinite"],
+)
+def test_unreadable_amount_in_cap_scope_fails_closed(
+    tmp_path,
+    monkeypatch,
+    metered,
+    scope,
+    bad_amount,
+):
+    """Finding: SUM counted a text amount as zero, so an unreadable row
+    freed budget. Any row the session or daily cap reads must be a finite,
+    non-negative number, or no reservation is made."""
+    from browser_fetch_router import cost
+
+    db_path, ledger, bucket = _ledger_with_amount(
+        tmp_path,
+        monkeypatch,
+        # The session scope is this session on any day; the day scope is
+        # any session today.
+        session_id="s1" if scope == "session" else "other",
+        day="2020-01-01" if scope == "session" else _LEDGER_DAY,
+        provider="parallel",
+        amount=bad_amount,
+    )
+    before = _rows(db_path)
+
+    with pytest.raises(cost.CostStoreUnavailable):
+        if metered:
+            _reserve_metered(ledger, bucket, "s1")
+        else:
+            ledger.reserve(
+                "s1",
+                "parallel",
+                0.001,
+                request_cap=0.001,
+                session_cap=0.05,
+                daily_cap=0.50,
+            )
+
+    # Nothing written: no row, no token, no lockout, no mirror line.
+    assert _rows(db_path) == before
+    assert not ledger.is_paid_disabled("s1")
+    assert not ledger.mirror_path.exists()
+    with pytest.raises(cost.CostStoreUnavailable):
+        if scope == "session":
+            ledger.session_total("s1")
+        else:
+            ledger.daily_total(_LEDGER_DAY)
+
+
+@pytest.mark.parametrize(
+    ("session_id", "day", "provider"),
+    [("s1", _LEDGER_DAY, "browser-use-cloud"), ("other", "2020-01-01", "parallel")],
+    ids=["other-pool", "other-session-and-day"],
+)
+def test_unreadable_amount_outside_cap_scope_is_not_read(
+    tmp_path,
+    monkeypatch,
+    session_id,
+    day,
+    provider,
+):
+    db_path, ledger, bucket = _ledger_with_amount(
+        tmp_path,
+        monkeypatch,
+        session_id=session_id,
+        day=day,
+        provider=provider,
+        amount="not-a-number",
+    )
+
+    assert _reserve_metered(ledger, bucket, "s1").status == "reserved"
+
+
+def test_plain_float_sum_emulation_drifts(tmp_path, emulate_plain_float_sum):
+    """Guards the emulation the cap-count tests rely on: under it, 49 rows
+    of 0.001 sum above 0.049."""
+    from contextlib import closing
+
+    from browser_fetch_router import cost
+
+    db_path = tmp_path / "cost.db"
+    CostLedger(db_path)
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.executemany(
+            "INSERT INTO costs VALUES (?, 's1', '2027-01-16', 'parallel', 0.001, 't')",
+            [(f"row-{index}",) for index in range(49)],
+        )
+    emulate_plain_float_sum()
+
+    with cost._connect(db_path) as conn:
+        assert conn.execute("SELECT SUM(estimated_cost_usd) FROM costs").fetchone() == (
+            0.04900000000000004,
+        )
+
+
+@pytest.mark.parametrize("sqlite_sum", ["native", "plain_float"])
+@pytest.mark.parametrize(
+    ("scope", "cap_rows"),
+    [("session", 50), ("day", 500)],
+)
+def test_cap_counts_are_exact_for_any_sqlite_sum(
+    tmp_path,
+    monkeypatch,
+    emulate_plain_float_sum,
+    sqlite_sum,
+    scope,
+    cap_rows,
+):
+    """Parallel's real caps, $0.05 a session and $0.50 a day at $0.001 a
+    call, are exactly 50 and 500 calls, even where SQLite's SUM drifts
+    above the true total."""
+    from contextlib import closing
+
+    from browser_fetch_router.read_web import (
+        PARALLEL_COST_POOL,
+        PARALLEL_DAILY_COST_CAP_USD,
+        PARALLEL_EXTRACT_COST_USD,
+        PARALLEL_SESSION_COST_CAP_USD,
+    )
+
+    assert (
+        PARALLEL_EXTRACT_COST_USD,
+        PARALLEL_SESSION_COST_CAP_USD,
+        PARALLEL_DAILY_COST_CAP_USD,
+    ) == (0.001, 0.05, 0.50)
+    db_path = tmp_path / "cost.db"
+    ledger = CostLedger(db_path)
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.executemany(
+            "INSERT INTO costs VALUES (?, ?, ?, 'parallel', 0.001, 't')",
+            [
+                (f"row-{index}", "s1" if scope == "session" else f"other-{index}", _LEDGER_DAY)
+                for index in range(cap_rows - 1)
+            ],
+        )
+    _set_cost_wall_clock(monkeypatch, _AFTER_MIDNIGHT)
+    if sqlite_sum == "plain_float":
+        emulate_plain_float_sum()
+
+    def reserve(session_id):
+        return ledger.reserve(
+            session_id,
+            "parallel",
+            PARALLEL_EXTRACT_COST_USD,
+            request_cap=PARALLEL_EXTRACT_COST_USD,
+            session_cap=PARALLEL_SESSION_COST_CAP_USD,
+            daily_cap=PARALLEL_DAILY_COST_CAP_USD,
+            pool=PARALLEL_COST_POOL,
+            session_lockout=False,
+        )
+
+    last_session = "s1" if scope == "session" else "last"
+    assert reserve(last_session)
+    assert reserve(last_session) is False
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM costs").fetchone() == (cap_rows,)
+
+
+def _parallel_ledger_with_rows(tmp_path, monkeypatch, *, scope, rows):
+    """A ledger holding `rows` Parallel rows of $0.001 today, in session s1
+    (scope "session") or one other session each (scope "day"), and a
+    `reserve(session_id)` that applies Parallel's real caps."""
+    from contextlib import closing
+
+    from browser_fetch_router.read_web import (
+        PARALLEL_COST_POOL,
+        PARALLEL_DAILY_COST_CAP_USD,
+        PARALLEL_EXTRACT_COST_USD,
+        PARALLEL_SESSION_COST_CAP_USD,
+    )
+
+    db_path = tmp_path / "cost.db"
+    ledger = CostLedger(db_path)
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.executemany(
+            "INSERT INTO costs VALUES (?, ?, ?, 'parallel', 0.001, 't')",
+            [
+                (f"row-{index}", "s1" if scope == "session" else f"other-{index}", _LEDGER_DAY)
+                for index in range(rows)
+            ],
+        )
+    _set_cost_wall_clock(monkeypatch, _AFTER_MIDNIGHT)
+
+    def reserve(session_id):
+        return ledger.reserve(
+            session_id,
+            "parallel",
+            PARALLEL_EXTRACT_COST_USD,
+            request_cap=PARALLEL_EXTRACT_COST_USD,
+            session_cap=PARALLEL_SESSION_COST_CAP_USD,
+            daily_cap=PARALLEL_DAILY_COST_CAP_USD,
+            pool=PARALLEL_COST_POOL,
+            session_lockout=False,
+        )
+
+    return db_path, ledger, reserve
+
+
+@pytest.mark.parametrize(
+    "caller_context",
+    [
+        {"prec": 2},
+        {"prec": 2, "rounding": decimal.ROUND_CEILING},
+        {"prec": 1, "rounding": decimal.ROUND_FLOOR},
+    ],
+    ids=["prec2", "prec2-round-ceiling", "prec1-round-floor"],
+)
+@pytest.mark.parametrize(
+    ("scope", "cap_rows"),
+    [("session", 50), ("day", 500)],
+)
+def test_cap_counts_hold_under_any_caller_decimal_context(
+    tmp_path,
+    monkeypatch,
+    caller_context,
+    scope,
+    cap_rows,
+):
+    """Finding: the ledger summed in the calling thread's decimal context.
+    Under `localcontext(prec=2)` 500 rows of $0.001 summed to $0.10 and a
+    501st call was admitted; rounding up refuses calls under the cap and
+    rounding down admits calls over it. The caps are exactly 50 and 500
+    calls in any caller context, and the caller's context is left as it
+    was."""
+    from contextlib import closing
+
+    db_path, _ledger, reserve = _parallel_ledger_with_rows(
+        tmp_path, monkeypatch, scope=scope, rows=cap_rows - 1
+    )
+    last_session = "s1" if scope == "session" else "last"
+
+    with decimal.localcontext(**caller_context) as caller:
+        assert reserve(last_session)
+        assert reserve(last_session) is False
+        assert caller.prec == caller_context["prec"]
+        assert caller.rounding == caller_context.get("rounding", decimal.ROUND_HALF_EVEN)
+        assert not caller.flags[decimal.Inexact]
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM costs").fetchone() == (cap_rows,)
+
+
+def test_a_ledger_total_that_would_lose_a_digit_fails_closed(tmp_path, monkeypatch):
+    """Inexact is trapped: a total the ledger context cannot hold exactly
+    refuses the reservation instead of being rounded. Real amounts never
+    need that many digits (see `_LEDGER_DECIMAL_CONTEXT`), so a two-digit
+    ledger context stands in: the first 100 rows sum to $0.10, and the
+    101st needs a third digit."""
+    from browser_fetch_router import cost
+
+    narrow = cost._LEDGER_DECIMAL_CONTEXT.copy()
+    narrow.prec = 2
+    monkeypatch.setattr(cost, "_LEDGER_DECIMAL_CONTEXT", narrow)
+    db_path, ledger, reserve = _parallel_ledger_with_rows(
+        tmp_path, monkeypatch, scope="day", rows=101
+    )
+    before = _rows(db_path)
+
+    with pytest.raises(cost.CostStoreUnavailable) as raised:
+        reserve("last")
+
+    assert raised.value.reason == "ledger_unavailable"
+    assert _rows(db_path) == before
+    assert not ledger.mirror_path.exists()
+    with pytest.raises(cost.CostStoreUnavailable):
+        ledger.daily_total(_LEDGER_DAY)
+
+
+# --- Lock contention is retryable, not a repair -------------------------------
+
+
+@pytest.mark.parametrize("held", ["init_lock", "database"])
+def test_contention_while_initializing_is_retryable(tmp_path, held):
+    """Finding: initialization folded lock timeouts into the repair reason
+    (ledger_unavailable). Another process holding the init sentinel or
+    cost.db past the deadline leaves a healthy store: retry later."""
+    from contextlib import ExitStack, closing
+
+    from browser_fetch_router import cost
+    from browser_fetch_router.paths import SentinelLock
+
+    db_path = tmp_path / "cost.db"
+    with ExitStack() as stack:
+        if held == "init_lock":
+            stack.enter_context(SentinelLock(db_path.with_name(f".{db_path.name}.init.lock")))
+        else:
+            # A rollback-journal writer holding an exclusive lock: switching
+            # the store to WAL needs that lock.
+            holder = stack.enter_context(
+                closing(sqlite3.connect(db_path, isolation_level=None))
+            )
+            holder.execute("BEGIN EXCLUSIVE")
+            stack.callback(holder.execute, "ROLLBACK")
+        started = time.monotonic()
+        with pytest.raises(cost.CostStoreUnavailable) as caught:
+            cost._initialize_cost_store(db_path, timeout_seconds=0.2)
+        assert time.monotonic() - started < 2.0
+
+    assert caught.value.reason == "ledger_busy"
+    assert cost.cost_controls_failure_reason(caught.value) == "ledger_busy"
+    # Once the lock is free the same store initializes.
+    cost._initialize_cost_store(db_path, timeout_seconds=2.0)
+
+
+@pytest.mark.parametrize("operation", ["consume", "retry_after_seconds"])
+def test_token_bucket_busy_store_is_retryable(tmp_path, monkeypatch, operation):
+    from contextlib import closing
+
+    from browser_fetch_router import cost
+
+    db_path = tmp_path / "cost.db"
+    bucket = cost.TokenBucket(db_path, "jina-reader-auth", capacity=20, refill_seconds=60)
+    real_connect = cost._connect
+
+    def short_busy_connect(path, *, timeout_seconds=0.05, deadline_monotonic=None):
+        return real_connect(
+            path,
+            timeout_seconds=timeout_seconds,
+            deadline_monotonic=deadline_monotonic,
+        )
+
+    monkeypatch.setattr(cost, "_connect", short_busy_connect)
+    with closing(sqlite3.connect(db_path, isolation_level=None)) as holder:
+        holder.execute("BEGIN IMMEDIATE")
+        try:
+            with pytest.raises(cost.CostStoreUnavailable) as caught:
+                getattr(bucket, operation)(now=100.0)
+        finally:
+            holder.execute("ROLLBACK")
+
+    assert caught.value.reason == "ledger_busy"

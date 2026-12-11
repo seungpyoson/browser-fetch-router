@@ -21,12 +21,19 @@ Expected: all valid public-page commands return `status: ok`. Unsafe, blocked, l
 
 ## 3. Paid Parallel Fallback
 
-Supply the key through the environment. Do not write it to files.
+Supply the key through the environment. Do not write it to files. A direct
+paid call needs the caller's `BFR_SESSION_ID` (`session_id` below: one id per
+task, reused for every call in it); without it the call is refused with
+`usage_error` (exit code 64).
 
 ```bash
-PARALLEL_API_KEY=... browser-fetch-router read-web https://raw.githubusercontent.com/octocat/Hello-World/master/README --allow-paid --json --no-cache
+BFR_SESSION_ID="$session_id" PARALLEL_API_KEY=... browser-fetch-router read-web https://raw.githubusercontent.com/octocat/Hello-World/master/README --allow-paid --json --no-cache
 PARALLEL_API_KEY=... browser-fetch-router test-acceptance --include-network --include-paid --json
 ```
+
+`test-acceptance` runs every case under the caller's `BFR_SESSION_ID` when it
+is set, or under one id it mints for the run when it is not, and reports the
+id it used as `session_id`.
 
 Expected: paid fallback returns `status: ok` when eligible and records provider/cost evidence when available.
 
@@ -76,10 +83,14 @@ Close the temporary Chrome window when done.
 
 ## 5. Interactive Browser
 
+Hosted providers need the caller's `BFR_SESSION_ID` (`session_id` below: one
+id per task, reused for every call in it); without it the call is refused with
+`usage_error` (exit code 64).
+
 Browser Use Cloud live smoke:
 
 ```bash
-BROWSER_USE_API_KEY=... browser-fetch-router interactive-browser \
+BFR_SESSION_ID="$session_id" BROWSER_USE_API_KEY=... browser-fetch-router interactive-browser \
   "Open https://example.com and report the page title" \
   --provider cloud \
   --allow-hosted-browser \
@@ -93,7 +104,7 @@ Expected: `status: ok`, provider evidence, content containing the page title, st
 Browserbase provider and local-discovery checks:
 
 ```bash
-browser-fetch-router interactive-browser "Open https://example.com and report the page title" --provider browserbase --allow-hosted-browser --json
+BFR_SESSION_ID="$session_id" browser-fetch-router interactive-browser "Open https://example.com and report the page title" --provider browserbase --allow-hosted-browser --json
 browser-fetch-router schema --json
 ```
 

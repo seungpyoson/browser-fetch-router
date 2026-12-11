@@ -10,7 +10,7 @@ Thin adapter for `browser-fetch-router interactive-browser`. Action classificati
 ## Required env
 
 - `BFR_AGENT=<agent-name>` (e.g. `claude`, `codex`, `gemini`, `kimi`, `opencode`, `pi`)
-- `BFR_SESSION_ID=<uuid-or-ulid>` — one per task, reused across all CLI calls in that task.
+- `BFR_SESSION_ID=<uuid-or-ulid>` — one per task, reused across all CLI calls in that task. Hosted providers (`browserbase`, `cloud`) refuse to run without it: `usage_error` (`hosted_session_id_missing`, exit `64`).
 
 ## Command
 

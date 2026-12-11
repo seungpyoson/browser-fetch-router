@@ -1027,7 +1027,17 @@ def test_cloud_failed_provider_result_still_enforces_reported_overrun(tmp_path, 
     assert ledger.is_paid_disabled("bfr-cloud-failed-overrun")
 
 
-@pytest.mark.parametrize("broken", ["mirror_locked", "mirror", "ledger"])
+@pytest.mark.parametrize(
+    ("broken", "reason"),
+    [
+        ("mirror_locked", "mirror_lock_timeout"),
+        ("ledger_locked", "ledger_busy"),
+        ("init_locked", "ledger_busy"),
+        ("mirror", "mirror_io_error"),
+        ("mirror_fifo", "mirror_io_error"),
+        ("ledger", "ledger_unavailable"),
+    ],
+)
 @pytest.mark.parametrize("provider", ["browserbase", "cloud"])
 def test_hosted_cost_controls_unavailable_blocks_dispatch(
     tmp_path,
@@ -1035,6 +1045,7 @@ def test_hosted_cost_controls_unavailable_blocks_dispatch(
     fail_if_blocked,
     provider,
     broken,
+    reason,
 ):
     import fcntl
     import os
@@ -1064,7 +1075,38 @@ def test_hosted_cost_controls_unavailable_blocks_dispatch(
 
     mirror = state_dir() / "cost.jsonl"
     holder = None
-    if broken == "mirror_locked":
+    db_holder = None
+    init_holder = None
+    if broken == "ledger_locked":
+        # Another writer holds the cost.db write lock past the busy timeout,
+        # shortened here from the 10 s default for the reservation only.
+        real_connect = cost._connect
+
+        def short_busy_connect(path, *, timeout_seconds=0.05, deadline_monotonic=None):
+            return real_connect(
+                path,
+                timeout_seconds=timeout_seconds,
+                deadline_monotonic=deadline_monotonic,
+            )
+
+        cost.CostLedger(state_dir() / "cost.db")
+        db_holder = sqlite3.connect(state_dir() / "cost.db", isolation_level=None)
+        db_holder.execute("BEGIN IMMEDIATE")
+        monkeypatch.setattr(cost, "_connect", short_busy_connect)
+    elif broken == "init_locked":
+        # Another process holds the store's init lock past the deadline,
+        # shortened here from the 10 s default.
+        from browser_fetch_router.paths import SentinelLock
+
+        real_init = cost._initialize_cost_store
+        monkeypatch.setattr(
+            cost,
+            "_initialize_cost_store",
+            lambda path: real_init(path, timeout_seconds=0.05),
+        )
+        init_holder = SentinelLock(state_dir() / ".cost.db.init.lock")
+        init_holder.__enter__()
+    elif broken == "mirror_locked":
         # Another writer holds the cost.jsonl flock past the bounded wait.
         # flock conflicts between separate open file descriptions, so a
         # second fd in this process stands in for it.
@@ -1077,9 +1119,14 @@ def test_hosted_cost_controls_unavailable_blocks_dispatch(
         # A directory where the audit mirror belongs makes the durable
         # append fail with a real OSError after the row is inserted.
         mirror.mkdir(parents=True)
+    elif broken == "mirror_fifo":
+        # A FIFO with no reader: a blocking open for writing would wait
+        # forever while the cost.db write lock is held.
+        mirror.parent.mkdir(parents=True, exist_ok=True)
+        os.mkfifo(mirror, 0o600)
     else:
         def unavailable(*_args, **_kwargs):
-            raise cost.CostStoreUnavailable()
+            raise cost.CostStoreUnavailable("ledger_unavailable")
 
         monkeypatch.setattr(interactive, "CostLedger", unavailable)
 
@@ -1094,6 +1141,11 @@ def test_hosted_cost_controls_unavailable_blocks_dispatch(
     finally:
         if holder is not None:
             os.close(holder)
+        if init_holder is not None:
+            init_holder.__exit__(None, None, None)
+        if db_holder is not None:
+            db_holder.execute("ROLLBACK")
+            db_holder.close()
 
     expected_provider = "browserbase" if provider == "browserbase" else "browser-use-cloud"
     assert result["status"] == "tool_setup_failed"
@@ -1101,6 +1153,7 @@ def test_hosted_cost_controls_unavailable_blocks_dispatch(
     assert result["evidence"] == {
         "provider": expected_provider,
         "session_id": "bfr-hosted-broken",
+        "reason": reason,
     }
     assert calls == []
     db_path = state_dir() / "cost.db"
@@ -1108,7 +1161,96 @@ def test_hosted_cost_controls_unavailable_blocks_dispatch(
         with closing(sqlite3.connect(db_path)) as conn:
             assert conn.execute("SELECT COUNT(*) FROM costs").fetchone()[0] == 0
     else:
-        assert broken == "ledger"
+        # The store was never opened: replaced, or its init lock held.
+        assert broken in {"ledger", "init_locked"}
+
+
+def _install_fake_hosted_providers(monkeypatch, calls):
+    from browser_fetch_router.providers import browser_use_cloud
+
+    def fake_run_task(**kwargs):
+        calls.append(kwargs)
+        return {"status": "ok", "provider": "fake", "evidence": {}}
+
+    monkeypatch.setenv("BROWSERBASE_API_KEY", "bb_secret")
+    monkeypatch.setenv("BROWSER_USE_API_KEY", "bu_secret")
+    monkeypatch.setitem(
+        sys.modules,
+        "browser_fetch_router.providers.browserbase_stagehand",
+        types.SimpleNamespace(run_task=fake_run_task),
+    )
+    monkeypatch.setattr(browser_use_cloud, "run_task", fake_run_task)
+
+
+@pytest.mark.parametrize("session", ["unset", "generated"])
+@pytest.mark.parametrize("provider", ["browserbase", "cloud"])
+def test_hosted_browser_requires_callers_session_id(
+    tmp_path, monkeypatch, provider, session
+):
+    """Hosted spend is capped per session. Without the caller's
+    BFR_SESSION_ID (unset, or an id generated earlier in this process,
+    which names one CLI call) the hosted call is refused with a usage error
+    naming BFR_SESSION_ID before the ledger is touched."""
+    import os
+
+    from browser_fetch_router import interactive
+    from browser_fetch_router.paths import state_dir
+    from browser_fetch_router.session import current_session_id
+
+    calls = []
+    monkeypatch.setenv("HOME", str(tmp_path))
+    _install_fake_hosted_providers(monkeypatch, calls)
+    if session == "generated":
+        generated = current_session_id()
+        assert os.environ["BFR_SESSION_ID"] == generated
+
+    result = interactive.run_interactive_browser(
+        "Open https://example.com and report the page title",
+        provider=provider,
+        allow_hosted_browser=True,
+        max_steps=3,
+        max_duration_sec=30,
+        max_cost_usd=0.25,
+    )
+
+    assert result["status"] == "usage_error"
+    assert result["error"]["code"] == "hosted_session_id_missing"
+    assert result["error"]["env"] == "BFR_SESSION_ID"
+    assert calls == []
+    assert not (state_dir() / "cost.db").exists()
+    assert not (state_dir() / "cost.jsonl").exists()
+
+
+def test_cli_hosted_browser_without_session_id_is_usage_error(
+    tmp_path, monkeypatch, capsys
+):
+    import json
+
+    from browser_fetch_router import cli
+    from browser_fetch_router.paths import state_dir
+    from browser_fetch_router.status import STATUS_EXIT_CODES
+
+    calls = []
+    monkeypatch.setenv("HOME", str(tmp_path))
+    _install_fake_hosted_providers(monkeypatch, calls)
+
+    rc = cli.main([
+        "interactive-browser",
+        "Open https://example.com and report the page title",
+        "--provider", "browserbase",
+        "--allow-hosted-browser",
+        "--max-cost-usd", "0.25",
+        "--json",
+    ])
+
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == STATUS_EXIT_CODES["usage_error"]
+    assert payload["status"] == "usage_error"
+    assert payload["error"]["code"] == "hosted_session_id_missing"
+    assert payload["error"]["env"] == "BFR_SESSION_ID"
+    assert calls == []
+    assert not (state_dir() / "cost.db").exists()
+
 
 
 # --------- Ledger failures after a hosted call was dispatched ---------------
@@ -1164,10 +1306,21 @@ def _repair_cost_mirror():
     (state_dir() / "cost.jsonl").rmdir()
 
 
-def _raise_sqlite_error(*_args, **_kwargs):
+def _raise_sqlite_busy(*_args, **_kwargs):
+    """A lock held past the timeout: cost_controls_failure_reason says
+    "ledger_busy"."""
     import sqlite3
 
-    raise sqlite3.OperationalError("database is locked")
+    exc = sqlite3.OperationalError("database is locked")
+    exc.sqlite_errorcode = sqlite3.SQLITE_BUSY
+    raise exc
+
+
+def _raise_sqlite_unavailable(*_args, **_kwargs):
+    """A store that needs repair: "ledger_unavailable"."""
+    import sqlite3
+
+    raise sqlite3.DatabaseError("database disk image is malformed")
 
 
 def _ledger():
@@ -1199,6 +1352,7 @@ def test_overrun_disables_session_before_release_when_mirror_fails(tmp_path, mon
     assert result["evidence"]["reported_total_cost_usd"] == "0.30"
     # release COMMITs its DELETE, then its mirror append fails.
     assert result["evidence"]["reservation_release_failed"] is True
+    assert result["evidence"]["ledger_failure_reason"] == "mirror_io_error"
     assert result.get("content_markdown") is None
     ledger = _ledger()
     assert ledger.is_paid_disabled("bfr-overrun-mirror")
@@ -1231,7 +1385,7 @@ def test_overrun_keeps_reservation_when_session_cannot_be_disabled(tmp_path, mon
         return original_release(self, handle)
 
     _install_hosted_provider(monkeypatch, tmp_path, "bfr-overrun-no-disable", run_task)
-    monkeypatch.setattr(CostLedger, "disable_session", _raise_sqlite_error)
+    monkeypatch.setattr(CostLedger, "disable_session", _raise_sqlite_busy)
     monkeypatch.setattr(CostLedger, "release", spy_release)
 
     result = _run_hosted("cloud")
@@ -1241,7 +1395,9 @@ def test_overrun_keeps_reservation_when_session_cannot_be_disabled(tmp_path, mon
     assert "paid call was dispatched" in result["error"]["message"]
     assert result["evidence"]["paid_call_dispatched"] is True
     assert result["evidence"]["session_disabled"] is False
-    assert result["evidence"]["reason"] == "provider_reported_overrun"
+    # `reason` says why the session could not be disabled.
+    assert result["evidence"]["reason"] == "ledger_busy"
+    assert result["evidence"]["cost_cap_reason"] == "provider_reported_overrun"
     assert result["evidence"]["reported_total_cost_usd"] == "0.30"
     assert released == []
     ledger = _ledger()
@@ -1275,6 +1431,7 @@ def test_settle_mirror_failure_disables_session(tmp_path, monkeypatch, provider_
     assert result["status"] == "cost_cap_exceeded"
     assert result["evidence"]["reason"] == "cost_record_failed"
     assert result["evidence"]["ledger_operation"] == "settle"
+    assert result["evidence"]["ledger_failure_reason"] == "mirror_io_error"
     ledger = _ledger()
     assert ledger.is_paid_disabled("bfr-settle-mirror")
     # settle COMMITted before its mirror append failed.
@@ -1285,8 +1442,8 @@ def test_settle_and_disable_failure_reports_cost_controls_unavailable(tmp_path, 
     from browser_fetch_router.cost import CostLedger
 
     def run_task(**_kwargs):
-        monkeypatch.setattr(CostLedger, "settle", _raise_sqlite_error)
-        monkeypatch.setattr(CostLedger, "disable_session", _raise_sqlite_error)
+        monkeypatch.setattr(CostLedger, "settle", _raise_sqlite_unavailable)
+        monkeypatch.setattr(CostLedger, "disable_session", _raise_sqlite_busy)
         return {
             "status": "ok",
             "provider": "browser-use-cloud",
@@ -1302,13 +1459,52 @@ def test_settle_and_disable_failure_reports_cost_controls_unavailable(tmp_path, 
     assert result["evidence"] == {
         "provider": "browser-use-cloud",
         "session_id": "bfr-settle-sqlite",
+        "reason": "ledger_busy",
         "paid_call_dispatched": True,
         "session_disabled": False,
-        "reason": "cost_record_failed",
+        "cost_cap_reason": "cost_record_failed",
         "ledger_operation": "settle",
+        "ledger_failure_reason": "ledger_unavailable",
     }
     # The unsettled reservation still holds the call's full cap.
     assert _ledger().session_total("bfr-settle-sqlite") == pytest.approx(0.25)
+
+
+def test_settle_without_reservation_row_disables_session(tmp_path, monkeypatch):
+    """`settle` returns False, without raising, when the reservation row is
+    gone: the reported cost is not recorded, so the session is disabled."""
+    import sqlite3
+    from contextlib import closing
+
+    from browser_fetch_router.paths import state_dir
+
+    calls = []
+
+    def run_task(**kwargs):
+        calls.append(kwargs)
+        with closing(sqlite3.connect(state_dir() / "cost.db")) as conn:
+            conn.execute("DELETE FROM costs")
+            conn.commit()
+        return {
+            "status": "ok",
+            "provider": "browser-use-cloud",
+            "content_markdown": "Page title: Example Domain",
+            "evidence": {"provider": "browser-use-cloud", "total_cost_usd": "0.18"},
+        }
+
+    _install_hosted_provider(monkeypatch, tmp_path, "bfr-settle-missing", run_task)
+
+    result = _run_hosted("cloud")
+
+    assert result["status"] == "cost_cap_exceeded"
+    assert result["evidence"]["reason"] == "cost_record_failed"
+    assert result["evidence"]["ledger_operation"] == "settle"
+    assert result["evidence"]["reservation_missing"] is True
+    assert "ledger_failure_reason" not in result["evidence"]
+    assert _ledger().is_paid_disabled("bfr-settle-missing")
+    second = _run_hosted("cloud")
+    assert second["status"] == "cost_cap_exceeded"
+    assert len(calls) == 1
 
 
 # Each case reaches a different `ledger.release` after dispatch:
@@ -1338,7 +1534,7 @@ def test_release_failure_after_dispatch_disables_session(
         if fault == "mirror":
             _break_cost_mirror()
         else:
-            monkeypatch.setattr(CostLedger, "release", _raise_sqlite_error)
+            monkeypatch.setattr(CostLedger, "release", _raise_sqlite_unavailable)
         if outcome == "exception":
             raise RuntimeError("provider transport crashed")
         return {
@@ -1357,6 +1553,9 @@ def test_release_failure_after_dispatch_disables_session(
     assert result["provider"] == _hosted_provider_id(provider)
     assert result["evidence"]["reason"] == "cost_record_failed"
     assert result["evidence"]["ledger_operation"] == "release"
+    assert result["evidence"]["ledger_failure_reason"] == (
+        "mirror_io_error" if fault == "mirror" else "ledger_unavailable"
+    )
     ledger = _ledger()
     assert ledger.is_paid_disabled(session_id)
     # A mirror failure comes after release COMMITs its DELETE; a sqlite
@@ -1380,8 +1579,8 @@ def test_release_and_disable_failure_reports_cost_controls_unavailable(
     session_id = f"bfr-release-down-{provider}-{outcome}"
 
     def run_task(**_kwargs):
-        monkeypatch.setattr(CostLedger, "release", _raise_sqlite_error)
-        monkeypatch.setattr(CostLedger, "disable_session", _raise_sqlite_error)
+        monkeypatch.setattr(CostLedger, "release", _raise_sqlite_unavailable)
+        monkeypatch.setattr(CostLedger, "disable_session", _raise_sqlite_busy)
         if outcome == "exception":
             raise RuntimeError("provider transport crashed")
         return {
@@ -1400,9 +1599,11 @@ def test_release_and_disable_failure_reports_cost_controls_unavailable(
     assert result["evidence"] == {
         "provider": _hosted_provider_id(provider),
         "session_id": session_id,
+        "reason": "ledger_busy",
         "paid_call_dispatched": True,
         "session_disabled": False,
-        "reason": "cost_record_failed",
+        "cost_cap_reason": "cost_record_failed",
         "ledger_operation": "release",
+        "ledger_failure_reason": "ledger_unavailable",
     }
     assert _ledger().session_total(session_id) == pytest.approx(0.25)

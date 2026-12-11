@@ -705,7 +705,7 @@ def test_limiter_storage_failure_is_static_and_skips_jina(monkeypatch, tmp_path)
 
     class BrokenBucket:
         def __init__(self, *_args, **_kwargs):
-            raise CostStoreUnavailable()
+            raise CostStoreUnavailable("ledger_unavailable")
 
     monkeypatch.setattr(module, "TokenBucket", BrokenBucket)
     monkeypatch.setattr(
@@ -1896,6 +1896,97 @@ def test_parallel_fallback_ignores_hosted_browser_spend(monkeypatch, tmp_path):
     )
 
 
+@pytest.mark.parametrize("sqlite_sum", ["native", "plain_float"])
+def test_parallel_real_session_cap_allows_exactly_fifty_calls(
+    monkeypatch,
+    tmp_path,
+    emulate_plain_float_sum,
+    sqlite_sum,
+):
+    """The real caps, unpatched: $0.05 a session at $0.001 a call is 50
+    calls, also where SQLite's SUM adds floats in order (before 3.43)."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PARALLEL_API_KEY", "test-parallel-key")
+    from browser_fetch_router import cost
+    from browser_fetch_router import read_web as module
+
+    assert module.PARALLEL_EXTRACT_COST_USD == 0.001
+    assert module.PARALLEL_SESSION_COST_CAP_USD == 0.05
+    clock = _FrozenClock(FROZEN_NOW)
+    monkeypatch.setattr(cost, "time", clock)
+    if sqlite_sum == "plain_float":
+        emulate_plain_float_sum()
+    calls = []
+
+    def counting_parallel(*args, **kwargs):
+        calls.append(True)
+        return _parallel_ok()
+
+    monkeypatch.setattr(module, "fetch_jina", _jina_insufficient)
+    monkeypatch.setattr(module, "fetch_parallel", counting_parallel)
+
+    statuses = []
+    for index in range(51):
+        # One token refills every 6 s (10 per 60 s), so the bucket never
+        # refuses here; only the session cap does.
+        clock.now = FROZEN_NOW + 6.0 * index
+        result = module.read_web(
+            f"https://example.com/real-cap-{index}",
+            allow_paid=True,
+            no_cache=True,
+            session_id="sess-real-cap",
+        )
+        statuses.append(result["status"])
+
+    assert statuses == ["ok"] * 50 + ["cost_cap_exceeded"]
+    assert result["error"]["code"] == "parallel_cost_cap_exceeded"
+    assert len(calls) == 50
+    assert len(_cost_rows("sess-real-cap")) == 50
+
+
+@pytest.mark.parametrize("scope", ["session", "day"])
+def test_parallel_unreadable_ledger_amount_blocks_call(monkeypatch, tmp_path, scope):
+    """A text amount in the cap's scope (SUM would count it as zero) means
+    spend cannot be read: no paid call, reported as needing repair."""
+    from contextlib import closing
+    from datetime import UTC, datetime
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PARALLEL_API_KEY", "test-parallel-key")
+    from browser_fetch_router import read_web as module
+    from browser_fetch_router.cost import CostLedger
+    from browser_fetch_router.paths import state_dir
+
+    _freeze_cost_clock(monkeypatch)
+    _seed_parallel_bucket(10.0)
+    CostLedger(state_dir() / "cost.db")
+    today = datetime.fromtimestamp(FROZEN_NOW, UTC).date().isoformat()
+    with closing(sqlite3.connect(state_dir() / "cost.db")) as conn, conn:
+        conn.execute(
+            "INSERT INTO costs VALUES ('bad-row', ?, ?, 'parallel', 'unreadable', 't')",
+            (
+                "sess-bad-amount" if scope == "session" else "sess-other",
+                "2020-01-01" if scope == "session" else today,
+            ),
+        )
+    seeded = _cost_rows()
+    monkeypatch.setattr(module, "fetch_jina", _jina_insufficient)
+    monkeypatch.setattr(module, "fetch_parallel", _forbidden_parallel)
+
+    result = module.read_web(
+        "https://example.com/bad-amount",
+        allow_paid=True,
+        no_cache=True,
+        session_id="sess-bad-amount",
+    )
+
+    assert result["status"] == "tool_setup_failed"
+    assert result["error"]["code"] == "parallel_cost_controls_unavailable"
+    assert result["error"]["reason"] == "ledger_unavailable"
+    assert _cost_rows() == seeded
+    assert _parallel_bucket_row() == (10.0, FROZEN_NOW)
+
+
 @pytest.mark.parametrize(
     "failure",
     [
@@ -2011,15 +2102,28 @@ def test_parallel_missing_key_spends_no_token_and_writes_no_row(
     assert _parallel_bucket_row() == (10.0, FROZEN_NOW)
 
 
-@pytest.mark.parametrize("broken", ["bucket", "ledger", "mirror", "mirror_locked"])
+@pytest.mark.parametrize(
+    ("broken", "reason"),
+    [
+        ("bucket", "ledger_unavailable"),
+        ("ledger", "ledger_unavailable"),
+        ("ledger_locked", "ledger_busy"),
+        ("init_locked", "ledger_busy"),
+        ("mirror", "mirror_io_error"),
+        ("mirror_fifo", "mirror_io_error"),
+        ("mirror_locked", "mirror_lock_timeout"),
+    ],
+)
 def test_parallel_cost_controls_unavailable_blocks_call(
     monkeypatch,
     tmp_path,
     broken,
+    reason,
     fail_if_blocked,
 ):
     import fcntl
     import os
+    import sqlite3
 
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("PARALLEL_API_KEY", "test-parallel-key")
@@ -2033,17 +2137,51 @@ def test_parallel_cost_controls_unavailable_blocks_call(
 
     class Broken:
         def __init__(self, *_args, **_kwargs):
-            raise CostStoreUnavailable()
+            raise CostStoreUnavailable("ledger_unavailable")
 
     holder = None
+    db_holder = None
+    init_holder = None
     if broken == "bucket":
         monkeypatch.setattr(module, "TokenBucket", Broken)
     elif broken == "ledger":
         monkeypatch.setattr(module, "CostLedger", Broken)
+    elif broken == "ledger_locked":
+        # Another writer holds the cost.db write lock past the busy timeout,
+        # shortened here from the 10 s default for the reservation only.
+        real_connect = cost._connect
+
+        def short_busy_connect(path, *, timeout_seconds=0.05, deadline_monotonic=None):
+            return real_connect(
+                path,
+                timeout_seconds=timeout_seconds,
+                deadline_monotonic=deadline_monotonic,
+            )
+
+        db_holder = sqlite3.connect(state_dir() / "cost.db", isolation_level=None)
+        db_holder.execute("BEGIN IMMEDIATE")
+        monkeypatch.setattr(cost, "_connect", short_busy_connect)
+    elif broken == "init_locked":
+        # Another process holds the store's init lock past the deadline,
+        # shortened here from the 10 s default.
+        from browser_fetch_router.paths import SentinelLock
+
+        real_init = cost._initialize_cost_store
+        monkeypatch.setattr(
+            cost,
+            "_initialize_cost_store",
+            lambda path: real_init(path, timeout_seconds=0.05),
+        )
+        init_holder = SentinelLock(state_dir() / ".cost.db.init.lock")
+        init_holder.__enter__()
     elif broken == "mirror":
         # A directory where the audit mirror belongs makes the durable
         # append fail with a real OSError after the row is inserted.
         (state_dir() / "cost.jsonl").mkdir()
+    elif broken == "mirror_fifo":
+        # A FIFO with no reader: a blocking open for writing would wait
+        # forever while the cost.db write lock is held.
+        os.mkfifo(state_dir() / "cost.jsonl", 0o600)
     else:
         # Another writer holds the cost.jsonl flock past the bounded wait.
         mirror = state_dir() / "cost.jsonl"
@@ -2065,9 +2203,15 @@ def test_parallel_cost_controls_unavailable_blocks_call(
     finally:
         if holder is not None:
             os.close(holder)
+        if init_holder is not None:
+            init_holder.__exit__(None, None, None)
+        if db_holder is not None:
+            db_holder.execute("ROLLBACK")
+            db_holder.close()
 
     assert result["status"] == "tool_setup_failed"
     assert result["error"]["code"] == "parallel_cost_controls_unavailable"
+    assert result["error"]["reason"] == reason
     assert _cost_rows() == []
     assert _parallel_bucket_row() == (10.0, FROZEN_NOW)
 
@@ -2090,5 +2234,136 @@ def test_parallel_fallback_requires_session_id(monkeypatch, tmp_path):
 
     assert result["status"] == "usage_error"
     assert result["error"]["code"] == "parallel_session_id_missing"
+    assert result["error"]["env"] == "BFR_SESSION_ID"
     assert _cost_rows() == []
     assert _parallel_bucket_row() == (10.0, FROZEN_NOW)
+
+
+def test_parallel_fallback_refuses_generated_session_id(monkeypatch, tmp_path):
+    """An id `current_session_id` generated because BFR_SESSION_ID is unset
+    names one process, so it is refused like a missing one."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PARALLEL_API_KEY", "test-parallel-key")
+    from browser_fetch_router import read_web as module
+    from browser_fetch_router.session import current_session_id
+
+    _freeze_cost_clock(monkeypatch)
+    _seed_parallel_bucket(10.0)
+    monkeypatch.setattr(module, "fetch_jina", _jina_insufficient)
+    monkeypatch.setattr(module, "fetch_parallel", _forbidden_parallel)
+
+    result = module.read_web(
+        "https://example.com/generated-session",
+        allow_paid=True,
+        no_cache=True,
+        session_id=current_session_id(),
+    )
+
+    assert result["status"] == "usage_error"
+    assert result["error"]["code"] == "parallel_session_id_missing"
+    assert result["error"]["env"] == "BFR_SESSION_ID"
+    assert _cost_rows() == []
+    assert _parallel_bucket_row() == (10.0, FROZEN_NOW)
+
+
+def test_cli_parallel_fallback_without_session_id_is_usage_error(
+    monkeypatch, tmp_path, capsys
+):
+    """BFR_SESSION_ID unset: the CLI would generate an id per process, giving
+    every call a fresh session cap. The paid call is refused with the
+    usage_error exit code before the bucket or the ledger is touched."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PARALLEL_API_KEY", "test-parallel-key")
+    from browser_fetch_router import cli
+    from browser_fetch_router import read_web as module
+    from browser_fetch_router.status import STATUS_EXIT_CODES
+
+    _freeze_cost_clock(monkeypatch)
+    _seed_parallel_bucket(10.0)
+    monkeypatch.setattr(module, "fetch_jina", _jina_insufficient)
+    monkeypatch.setattr(module, "fetch_parallel", _forbidden_parallel)
+
+    rc = cli.main([
+        "read-web", "https://example.com/cli-no-session", "--allow-paid", "--json", "--no-cache",
+    ])
+
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == STATUS_EXIT_CODES["usage_error"]
+    assert payload["status"] == "usage_error"
+    assert payload["error"]["code"] == "parallel_session_id_missing"
+    assert payload["error"]["env"] == "BFR_SESSION_ID"
+    assert _cost_rows() == []
+    assert _parallel_bucket_row() == (10.0, FROZEN_NOW)
+
+
+def test_cli_parallel_fallback_charges_the_callers_session_id(
+    monkeypatch, tmp_path, capsys
+):
+    """With BFR_SESSION_ID set, the CLI's paid call goes ahead and is
+    charged to that session."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PARALLEL_API_KEY", "test-parallel-key")
+    monkeypatch.setenv("BFR_SESSION_ID", "bfr-cli-caller")
+    from browser_fetch_router import cli
+    from browser_fetch_router import read_web as module
+
+    _freeze_cost_clock(monkeypatch)
+    calls = []
+
+    def recording_parallel(*args, **kwargs):
+        calls.append(args)
+        return _parallel_ok()
+
+    monkeypatch.setattr(module, "fetch_jina", _jina_insufficient)
+    monkeypatch.setattr(module, "fetch_parallel", recording_parallel)
+
+    cli.main([
+        "read-web", "https://example.com/cli-session", "--allow-paid", "--json", "--no-cache",
+    ])
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["provider"] == "parallel"
+    assert len(calls) == 1
+    assert _cost_rows() == [("bfr-cli-caller", "parallel", 0.001)]
+
+
+@pytest.mark.parametrize(
+    "doc",
+    ["README.md", "docs/browser-fetch-router-read-web-contract.md"],
+)
+def test_parallel_docs_state_the_real_scope_of_its_controls(doc):
+    """The bucket and caps live in one state directory, not one machine; the
+    price behind the caps is unverified, so they are call counts; the daily
+    cap counts calls by the UTC day they are approved, so a calendar day can
+    see more requests sent; Parallel ignores hosted-browser lockouts."""
+    from pathlib import Path
+
+    from browser_fetch_router.read_web import (
+        PARALLEL_DAILY_COST_CAP_USD,
+        PARALLEL_EXTRACT_COST_USD,
+        PARALLEL_SESSION_COST_CAP_USD,
+    )
+
+    repo = Path(__file__).resolve().parents[2]
+    text = " ".join((repo / doc).read_text(encoding="utf-8").split())
+    session_calls = round(PARALLEL_SESSION_COST_CAP_USD / PARALLEL_EXTRACT_COST_USD)
+    daily_calls = round(PARALLEL_DAILY_COST_CAP_USD / PARALLEL_EXTRACT_COST_USD)
+
+    for phrase in (
+        "`$HOME/.local/state/browser-fetch-router`",
+        "not machine-wide" if doc.startswith("docs/") else "not per machine",
+        "not verified against Parallel's billing",
+        f"{session_calls} calls per session",
+        f"{daily_calls} calls per day",
+        "The daily cap counts calls by the UTC day they are approved",
+        "a call approved just before 00:00 UTC and sent just after it counts "
+        "against the earlier day",
+        f"can exceed {daily_calls} by the calls in flight at midnight "
+        f"({daily_calls + 1} for a single caller)",
+        "burst of 10",
+        "one call every 6 seconds",
+        "Parallel does not honour hosted-browser lockouts",
+    ):
+        assert phrase in text, phrase
+    for overstatement in ("every process on the machine", "rate limited per machine"):
+        assert overstatement not in text, overstatement

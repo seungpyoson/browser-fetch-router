@@ -14,6 +14,7 @@ from browser_fetch_router.cost import (
     CostLedger,
     CostStoreUnavailable,
     TokenBucket,
+    cost_controls_failure_reason,
 )
 from browser_fetch_router.env_allowlist import (
     provider_credential,
@@ -26,6 +27,7 @@ from browser_fetch_router.providers import jina as _jina
 from browser_fetch_router.providers import parallel as _parallel
 from browser_fetch_router.providers import reddit as _reddit
 from browser_fetch_router.schema import envelope
+from browser_fetch_router.session import is_caller_session_id
 from browser_fetch_router.url_safety import normalize_and_validate_url
 
 X_HOSTS = {"x.com", "twitter.com", "www.x.com", "www.twitter.com", "mobile.twitter.com", "m.twitter.com"}
@@ -36,13 +38,16 @@ JINA_AUTHENTICATED_CACHE_NAMESPACE = "jina-reader:authenticated:v2"
 JINA_PARALLEL_CACHE_NAMESPACE = "jina-reader:parallel-fallback:v2"
 
 # Parallel Extract is listed at $1 per 1,000 URLs (docs.parallel.ai
-# pricing, as reported by a web search on 2026-12-10). Each fallback call
-# sends one URL, so the ledger records each call at this price.
+# pricing, as reported by a web search on 2026-12-10; not verified against
+# Parallel's billing). Each fallback call sends one URL, so the ledger
+# records each call at this price, and the caps below are in effect 50
+# calls per session and 500 per UTC day, per state directory.
 PARALLEL_EXTRACT_COST_USD = 0.001
 PARALLEL_SESSION_COST_CAP_USD = 0.05
 PARALLEL_DAILY_COST_CAP_USD = 0.50
 # Parallel has its own budget: hosted-browser spend does not count toward
-# it, and Parallel never locks a session out of hosted browsers.
+# it, Parallel never locks a session out of hosted browsers, and a session
+# that hosted browsers locked out can still make Parallel calls.
 PARALLEL_COST_POOL = frozenset({"parallel"})
 
 # Module-level fetch functions so tests can monkeypatch them.
@@ -457,15 +462,21 @@ def _capped_parallel_fetch(
 ) -> dict[str, Any]:
     """Make one paid Parallel call only after the shared rate bucket and the
     cost ledger both allow it. Fails closed: if either control cannot be
-    checked, no paid call is made. The key is checked first, and the token
-    and ledger row are taken in one transaction, so a refused attempt
-    spends neither."""
+    checked, no paid call is made. The caller's session id is required
+    and checked first, then the key; the token and ledger row are taken in
+    one transaction, so a refused attempt spends neither."""
     session_id = ctx.get("session_id")
-    if not session_id:
+    if not is_caller_session_id(session_id):
+        # Missing, or generated for this process because BFR_SESSION_ID is
+        # unset: the per-session cap would start over on every CLI call.
         return _parallel_local_result(
             "usage_error",
             code="parallel_session_id_missing",
-            message="A session id is required to account Parallel spend",
+            message=(
+                "Parallel spend is capped per session: set BFR_SESSION_ID to "
+                "one id per task and reuse it for every call in that task"
+            ),
+            env="BFR_SESSION_ID",
         )
     api_key = _parallel.require_key()
     if api_key is None:
@@ -490,11 +501,12 @@ def _capped_parallel_fetch(
             pool=PARALLEL_COST_POOL,
             session_lockout=False,
         )
-    except (CostStoreUnavailable, sqlite3.Error, OSError):
+    except (CostStoreUnavailable, sqlite3.Error, OSError) as exc:
         return _parallel_local_result(
             "tool_setup_failed",
             code="parallel_cost_controls_unavailable",
             message="Parallel rate limiter or cost ledger is unavailable; no paid call was made",
+            reason=cost_controls_failure_reason(exc),
         )
     if reservation.status == "rate_limited":
         return _parallel_local_result(

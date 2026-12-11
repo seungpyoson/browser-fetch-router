@@ -210,6 +210,38 @@ def test_interactive_browser_help_and_schema_mark_provider_capabilities():
     assert "local" not in capabilities
 
 
+def test_paid_help_and_schema_name_the_callers_session_id():
+    """Paid Parallel and hosted providers refuse to run without the caller's
+    BFR_SESSION_ID, so help and schema list it with the key and the flag
+    wherever they say what those routes need."""
+    from browser_fetch_router.schema import schema_payload
+
+    def flat(text):
+        return " ".join(text.split())
+
+    read_web_help = run_cli("read-web", "--help")
+    interactive_help = run_cli("interactive-browser", "--help")
+    flags = schema_payload()["output_schema"]["commandFlags"]
+
+    assert read_web_help.returncode == 0
+    assert interactive_help.returncode == 0
+    parallel = "--allow-paid, PARALLEL_API_KEY and the caller's BFR_SESSION_ID"
+    assert parallel in flat(read_web_help.stdout)
+    assert parallel in flags["read-web"]["description"]
+    hosted = (
+        "cloud=live with BROWSER_USE_API_KEY, --allow-hosted-browser and the "
+        "caller's BFR_SESSION_ID",
+        "browserbase=live with BROWSERBASE_API_KEY, --allow-hosted-browser and "
+        "the caller's BFR_SESSION_ID",
+    )
+    for phrase in hosted:
+        assert phrase in flat(interactive_help.stdout)
+        assert phrase in flags["interactive-browser"]["description"]
+        assert phrase in flags["interactive-browser"]["properties"]["--provider"]["description"]
+    # The --provider help names it for both providers too.
+    assert flat(interactive_help.stdout).count("BFR_SESSION_ID") == 4
+
+
 def test_invalid_flag_is_structured_usage_error():
     result = run_cli("read-web", "--invalid-flag", "--json")
     assert result.returncode == 64

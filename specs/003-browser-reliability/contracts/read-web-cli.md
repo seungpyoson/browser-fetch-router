@@ -45,9 +45,16 @@ browser-fetch-router read-web https://www.reddit.com/r/python/ --json
 browser-fetch-router test-acceptance --include-network --json
 ```
 
-Paid fallback smoke, with a real key supplied by environment:
+Paid fallback smoke, with a real key supplied by environment. A direct paid
+call also needs the caller's `BFR_SESSION_ID` (`session_id` below: one id per
+task, reused for every call in it), or it is refused with `usage_error` /
+`parallel_session_id_missing` (exit code 64):
 
 ```bash
-PARALLEL_API_KEY=... browser-fetch-router read-web https://raw.githubusercontent.com/octocat/Hello-World/master/README --allow-paid --json --no-cache
+BFR_SESSION_ID="$session_id" PARALLEL_API_KEY=... browser-fetch-router read-web https://raw.githubusercontent.com/octocat/Hello-World/master/README --allow-paid --json --no-cache
 browser-fetch-router test-acceptance --include-network --include-paid --json
 ```
+
+`test-acceptance` runs every case under the caller's `BFR_SESSION_ID` when it
+is set, or under one id it mints for the run when it is not, and reports the
+id it used as `session_id`.

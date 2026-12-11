@@ -26,10 +26,18 @@ def _isolate_user_state(tmp_path_factory, monkeypatch):
     removed so no test can make a real paid call; a test that needs a key
     sets a fake one itself. Agent home overrides are removed so installs
     resolve under the per-test HOME. Tests that set HOME themselves still
-    override this one."""
+    override this one.
+
+    BFR_SESSION_ID starts unset in every test. A CLI call without it writes
+    a generated id into os.environ, and paid paths refuse generated ids, so
+    a leaked one would make results depend on test order. setenv records
+    the caller's value for undo before delenv removes it, so teardown
+    restores it even after such a write. Tests that need an id set one."""
     monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
     for name in (*KNOWN_PROVIDER_KEYS, *AGENT_HOME_VARS):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("BFR_SESSION_ID", "isolated")
+    monkeypatch.delenv("BFR_SESSION_ID")
 
 
 @pytest.fixture
@@ -45,8 +53,11 @@ def fail_if_blocked():
 
     @contextmanager
     def guard(seconds: int = 5):
-        if seconds <= 0:
-            raise ValueError("fail_if_blocked needs a positive number of seconds")
+        # signal.alarm takes whole seconds; bool is an int but never meant.
+        if isinstance(seconds, bool) or not isinstance(seconds, int) or seconds <= 0:
+            raise ValueError(
+                f"fail_if_blocked needs a positive whole number of seconds, got {seconds!r}"
+            )
         if signal.getitimer(signal.ITIMER_REAL)[0] > 0:
             raise RuntimeError("fail_if_blocked cannot run inside another SIGALRM timer")
 
@@ -54,11 +65,47 @@ def fail_if_blocked():
             raise AssertionError(f"call blocked for more than {seconds}s")
 
         previous = signal.signal(signal.SIGALRM, _blocked)
-        signal.alarm(seconds)
         try:
+            signal.alarm(seconds)
             yield
         finally:
             signal.alarm(0)
             signal.signal(signal.SIGALRM, previous)
 
     return guard
+
+
+class _PlainFloatSum:
+    """SQLite's SUM before 3.43: REAL values added in order in binary
+    floating point. 3.43 switched to Kahan-Babuska-Neumaier summation."""
+
+    def __init__(self):
+        self.total = None
+
+    def step(self, value):
+        if isinstance(value, (int, float)):
+            self.total = (0.0 if self.total is None else self.total) + value
+
+    def finalize(self):
+        return self.total
+
+
+@pytest.fixture
+def emulate_plain_float_sum(monkeypatch):
+    """Call to make every cost.db connection cost.py opens use SQLite's SUM
+    from before 3.43, so cap tests do not depend on the local SQLite.
+    Under it, 49 rows of 0.001 sum to 0.04900000000000004."""
+    from browser_fetch_router import cost
+
+    def apply():
+        real_connect = cost._connect
+
+        @contextmanager
+        def connect(path, **kwargs):
+            with real_connect(path, **kwargs) as conn:
+                conn.create_aggregate("SUM", 1, _PlainFloatSum)
+                yield conn
+
+        monkeypatch.setattr(cost, "_connect", connect)
+
+    return apply
