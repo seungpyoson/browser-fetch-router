@@ -23,7 +23,7 @@
     "read-web": {
       "type": "object",
       "required": ["url"],
-      "description": "Fetch a public web URL through the shared router. Paid Parallel fallback runs only with --allow-paid and PARALLEL_API_KEY.",
+      "description": "Fetch a public web URL through the shared router. Paid Parallel fallback runs only with --allow-paid, PARALLEL_API_KEY and the caller's BFR_SESSION_ID.",
       "properties": {
         "url": { "type": "string", "format": "uri" },
         "--json": { "type": "boolean" },
@@ -55,11 +55,11 @@
     "interactive-browser": {
       "type": "object",
       "required": ["task"],
-      "description": "Interactive browser task runner. Provider capability truth: cloud=live with BROWSER_USE_API_KEY and --allow-hosted-browser; browserbase=live with BROWSERBASE_API_KEY and --allow-hosted-browser; optional BROWSERBASE_PROJECT_ID is passed through when present.",
+      "description": "Interactive browser task runner. Provider capability truth: cloud=live with BROWSER_USE_API_KEY, --allow-hosted-browser and the caller's BFR_SESSION_ID; browserbase=live with BROWSERBASE_API_KEY, --allow-hosted-browser and the caller's BFR_SESSION_ID; optional BROWSERBASE_PROJECT_ID is passed through when present.",
       "properties": {
         "task": { "type": "string" },
         "--json": { "type": "boolean" },
-        "--provider": { "enum": ["browserbase", "cloud"], "description": "cloud=live with BROWSER_USE_API_KEY and --allow-hosted-browser; browserbase=live with BROWSERBASE_API_KEY and --allow-hosted-browser; optional BROWSERBASE_PROJECT_ID is passed through when present" },
+        "--provider": { "enum": ["browserbase", "cloud"], "description": "cloud=live with BROWSER_USE_API_KEY, --allow-hosted-browser and the caller's BFR_SESSION_ID; browserbase=live with BROWSERBASE_API_KEY, --allow-hosted-browser and the caller's BFR_SESSION_ID; optional BROWSERBASE_PROJECT_ID is passed through when present" },
         "--allow-hosted-browser": { "type": "boolean" },
         "--confirm-irreversible": { "type": "string" },
         "--max-steps": { "type": "integer", "default": 10, "description": "Maximum interactive task steps. Browser Use Cloud is enforced by polling provider stepCount and stopping nonterminal sessions at the cap." },

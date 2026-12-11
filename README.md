@@ -104,11 +104,13 @@ export CHROME_BIN="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 
 ### interactive-browser Providers
 
-- `--provider cloud` is live when `BROWSER_USE_API_KEY` is present and
-  `--allow-hosted-browser` is supplied.
-- `--provider browserbase` is live when `BROWSERBASE_API_KEY` is present and
-  `--allow-hosted-browser` is supplied. If your Browserbase account requires a
-  project id, also set `BROWSERBASE_PROJECT_ID`.
+- `--provider cloud` is live when `BROWSER_USE_API_KEY` is present,
+  `--allow-hosted-browser` is supplied and the caller's `BFR_SESSION_ID` is
+  set.
+- `--provider browserbase` is live when `BROWSERBASE_API_KEY` is present,
+  `--allow-hosted-browser` is supplied and the caller's `BFR_SESSION_ID` is
+  set. If your Browserbase account requires a project id, also set
+  `BROWSERBASE_PROJECT_ID`.
 - Local interactive mode is not advertised as a daily-use provider in this
   build because it would require additional model/provider credentials.
 

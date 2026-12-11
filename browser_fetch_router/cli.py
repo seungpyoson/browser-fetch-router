@@ -293,7 +293,8 @@ def build_parser() -> argparse.ArgumentParser:
         "read-web",
         description=(
             "Fetch a public web URL through the shared router. Paid Parallel "
-            "fallback runs only with --allow-paid and PARALLEL_API_KEY."
+            "fallback runs only with --allow-paid, PARALLEL_API_KEY and the "
+            "caller's BFR_SESSION_ID."
         ),
     )
     read_web.add_argument("url")
@@ -369,8 +370,10 @@ def build_parser() -> argparse.ArgumentParser:
         "interactive-browser",
         description=(
             "Interactive browser task runner. Provider capability truth: "
-            "cloud=live with BROWSER_USE_API_KEY and --allow-hosted-browser; "
-            "browserbase=live with BROWSERBASE_API_KEY and --allow-hosted-browser; "
+            "cloud=live with BROWSER_USE_API_KEY, --allow-hosted-browser and "
+            "the caller's BFR_SESSION_ID; "
+            "browserbase=live with BROWSERBASE_API_KEY, --allow-hosted-browser "
+            "and the caller's BFR_SESSION_ID; "
             "optional BROWSERBASE_PROJECT_ID is passed through when present."
         ),
     )
@@ -380,8 +383,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--provider",
         choices=["browserbase", "cloud"],
         help=(
-            "cloud=live with BROWSER_USE_API_KEY; "
-            "browserbase=live with BROWSERBASE_API_KEY and optional BROWSERBASE_PROJECT_ID"
+            "cloud=live with BROWSER_USE_API_KEY and the caller's BFR_SESSION_ID; "
+            "browserbase=live with BROWSERBASE_API_KEY, the caller's "
+            "BFR_SESSION_ID and optional BROWSERBASE_PROJECT_ID"
         ),
     )
     browser.add_argument("--allow-hosted-browser", action="store_true")

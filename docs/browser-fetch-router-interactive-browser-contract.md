@@ -6,11 +6,13 @@ cost ledgering stay in the CLI.
 
 ## Provider Capability Truth
 
-- `--provider cloud` is live when `BROWSER_USE_API_KEY` is present and
-  `--allow-hosted-browser` is supplied.
-- `--provider browserbase` is live when `BROWSERBASE_API_KEY` is present and
-  `--allow-hosted-browser` is supplied. `BROWSERBASE_PROJECT_ID` is optional
-  account configuration and is passed through when present.
+- `--provider cloud` is live when `BROWSER_USE_API_KEY` is present,
+  `--allow-hosted-browser` is supplied and the caller's `BFR_SESSION_ID` is
+  set.
+- `--provider browserbase` is live when `BROWSERBASE_API_KEY` is present,
+  `--allow-hosted-browser` is supplied and the caller's `BFR_SESSION_ID` is
+  set. `BROWSERBASE_PROJECT_ID` is optional account configuration and is
+  passed through when present.
 - Local interactive mode is not a daily-use provider choice unless it gains an
   end-to-end implementation without additional secret sprawl.
 
