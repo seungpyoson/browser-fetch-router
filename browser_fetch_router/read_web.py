@@ -37,9 +37,9 @@ JINA_ANONYMOUS_CACHE_NAMESPACE = "jina-reader:anonymous:v2"
 JINA_AUTHENTICATED_CACHE_NAMESPACE = "jina-reader:authenticated:v2"
 JINA_PARALLEL_CACHE_NAMESPACE = "jina-reader:parallel-fallback:v2"
 
-# Parallel Extract is listed at $1 per 1,000 URLs (docs.parallel.ai
-# pricing, as reported by a web search on 2026-12-10; not verified against
-# Parallel's billing). Each fallback call sends one URL, so the ledger
+# Parallel Extract is listed at $1 per 1,000 URLs (Extract row of
+# https://docs.parallel.ai/getting-started/pricing, checked 2026-12-11; not
+# checked against a bill). Each fallback call sends one URL, so the ledger
 # records each call at this price, and the caps below are in effect 50
 # calls per session and 500 per UTC day, per state directory.
 PARALLEL_EXTRACT_COST_USD = 0.001

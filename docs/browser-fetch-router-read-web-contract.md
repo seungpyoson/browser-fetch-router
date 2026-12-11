@@ -127,9 +127,9 @@ The cost policy is enforced in the shared CLI before any paid request:
   minute. An empty bucket returns `rate_limited / parallel_local_rate_limited`
   with `retry_after_seconds`.
 - Each call is recorded in the cost ledger at $0.001 against the caller's
-  session id: one URL at Parallel's listed $1 per 1,000 URLs, a price
-  reported by a web search on 2026-12-10 and not verified against Parallel's
-  billing. Caps: $0.05 per session and $0.50 per UTC day across all sessions
+  session id: one URL at Parallel's listed $1 per 1,000 URLs (the Extract
+  row of https://docs.parallel.ai/getting-started/pricing, checked
+  2026-12-11; not checked against a bill). Caps: $0.05 per session and $0.50 per UTC day across all sessions
   in the same state directory. At the recorded price these are in effect
   call-count caps, exactly 50 calls per session and 500 calls per day,
   whatever Parallel actually bills. A refused reservation returns
@@ -138,8 +138,8 @@ The cost policy is enforced in the shared CLI before any paid request:
   their request goes out. The ledger approves a call, then the request is
   sent; a call approved just before 00:00 UTC and sent just after it counts
   against the earlier day. No approval day exceeds 500 calls, but the
-  requests sent within one calendar day can exceed 500 by the calls in
-  flight at midnight (501 for a single caller). This is inherent to
+  requests sent within one calendar day can exceed 500 by the previous
+  day's calls approved but not yet sent at midnight. This is inherent to
   approving before sending and is not prevented.
 - Parallel's ledger rows form their own budget: hosted-browser spend does not
   count toward them, and reaching the Parallel cap does not lock the session

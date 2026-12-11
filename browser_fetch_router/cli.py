@@ -383,9 +383,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--provider",
         choices=["browserbase", "cloud"],
         help=(
-            "cloud=live with BROWSER_USE_API_KEY and the caller's BFR_SESSION_ID; "
-            "browserbase=live with BROWSERBASE_API_KEY, the caller's "
-            "BFR_SESSION_ID and optional BROWSERBASE_PROJECT_ID"
+            "cloud=live with BROWSER_USE_API_KEY, --allow-hosted-browser and the "
+            "caller's BFR_SESSION_ID; browserbase=live with BROWSERBASE_API_KEY, "
+            "--allow-hosted-browser and the caller's BFR_SESSION_ID, with "
+            "optional BROWSERBASE_PROJECT_ID"
         ),
     )
     browser.add_argument("--allow-hosted-browser", action="store_true")
