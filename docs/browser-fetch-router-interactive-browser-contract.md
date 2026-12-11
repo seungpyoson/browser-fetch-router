@@ -68,5 +68,23 @@ call is made: `tool_setup_failed / hosted_cost_controls_unavailable`.
 - `ledger_unavailable`: `cost.db` could not be opened, read or written.
   Repair the state directory.
 
+If the ledger fails after a hosted call was dispatched (the reservation cannot
+be released or settled to the reported cost), the session's paid calls are
+disabled and the call returns `cost_cap_exceeded` with evidence
+`reason: cost_record_failed`, `ledger_operation: release | settle` and
+`ledger_failure_reason` (one of the four values above), or
+`reservation_missing: true` when `settle` found no reservation row. For a
+provider-reported overrun the session is disabled before its reservation is
+released, so a failed release leaves the session disabled and the reservation
+in place (`reservation_release_failed: true` with `ledger_failure_reason`). If
+the session cannot be disabled either, the call returns
+`tool_setup_failed / hosted_cost_controls_unavailable` with evidence
+`paid_call_dispatched: true`, `session_disabled: false`, `reason` (why the
+disable failed, one of the four values above), `cost_cap_reason`
+(`cost_record_failed` or `provider_reported_overrun`) and, for a failed
+record, `ledger_operation` and `ledger_failure_reason` or `reservation_missing`.
+Any reservation that was not released keeps counting against the session and
+daily caps.
+
 Secrets must come from documented environment variables or the user's local key
 registry. They must not be stored in docs, adapters, tests, or plugin files.
