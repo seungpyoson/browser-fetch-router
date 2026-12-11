@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import decimal
 import json
 import math
 import os
@@ -9,7 +10,7 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from pathlib import Path
 from typing import Any, Iterator, Literal
 
@@ -162,13 +163,57 @@ def _validated_bucket_state(
     return tokens, updated_at
 
 
+# Ledger sums and cap comparisons run in this context, never in the calling
+# thread's: a caller's `localcontext(prec=2)` rounded 500 rows of $0.001 to
+# $0.10 and admitted a 501st call, and a changed rounding mode moves totals
+# either way. Every field is set here; none is copied from
+# `decimal.DefaultContext`, which a program can change.
+#
+# Each amount is `Decimal(repr(float))`: at most 17 significant digits, the
+# first no higher than 10**308 and the last no lower than 10**-340. A sum of
+# fewer than 10**50 such amounts therefore needs fewer than 700 digits, so
+# at this precision every total of finite amounts is exact. Inexact is
+# trapped all the same: a total that would lose a digit raises instead of
+# being rounded, and the reservation fails closed (see `_ledger_decimal`).
+_LEDGER_DECIMAL_CONTEXT = decimal.Context(
+    prec=700,
+    rounding=decimal.ROUND_HALF_EVEN,
+    Emin=-999_999,
+    Emax=999_999,
+    capitals=1,
+    clamp=0,
+    flags=[],
+    traps=[
+        decimal.Inexact,
+        decimal.InvalidOperation,
+        decimal.DivisionByZero,
+        decimal.Overflow,
+    ],
+)
+
+
+@contextmanager
+def _ledger_decimal() -> Iterator[None]:
+    """Run the enclosed ledger arithmetic and comparisons in a copy of
+    `_LEDGER_DECIMAL_CONTEXT`. A trapped signal means a total cannot be
+    computed exactly, so spend cannot be read: CostStoreUnavailable
+    ("ledger_unavailable"), and no paid call is made."""
+    try:
+        with localcontext(_LEDGER_DECIMAL_CONTEXT):
+            yield
+    except decimal.DecimalException:
+        raise CostStoreUnavailable("ledger_unavailable") from None
+
+
 def _exact_usd(value: float) -> Decimal:
     """`value` as the decimal it prints as: 0.001 is exactly Decimal("0.001").
 
     Cap checks add and compare these, never binary floats, so the counts
     the caps imply hold exactly: fifty $0.001 rows are exactly $0.05. A
     float sum can drift either way (49 x 0.001 is 0.04900000000000004
-    under plain addition, which SQLite's SUM used before 3.43)."""
+    under plain addition, which SQLite's SUM used before 3.43). The
+    conversion from the string is exact in any context; the additions and
+    comparisons run under `_ledger_decimal`."""
     return Decimal(repr(value))
 
 
@@ -184,20 +229,23 @@ def _spent_usd(
     NULL as zero, so one unreadable row would silently free budget. Any
     row whose amount is not a finite, non-negative number (NULL, text,
     blob, infinite or negative) means spend cannot be read, and raises
-    CostStoreUnavailable: the ledger needs repair before more paid calls."""
+    CostStoreUnavailable: the ledger needs repair before more paid calls.
+    The sum runs under `_ledger_decimal`, whatever the caller's decimal
+    context."""
     total = Decimal(0)
     rows = conn.execute(
         f"SELECT estimated_cost_usd FROM costs WHERE {where}",
         params,
     )
-    for (value,) in rows:
-        if (
-            type(value) not in (int, float)
-            or not math.isfinite(value)
-            or value < 0
-        ):
-            raise CostStoreUnavailable("ledger_unavailable")
-        total += _exact_usd(value)
+    with _ledger_decimal():
+        for (value,) in rows:
+            if (
+                type(value) not in (int, float)
+                or not math.isfinite(value)
+                or value < 0
+            ):
+                raise CostStoreUnavailable("ledger_unavailable")
+            total += _exact_usd(value)
     return total
 
 
@@ -512,8 +560,12 @@ class CostLedger:
                     "day = ?" + pool_filter,
                     (today, *pool_params),
                 )
-                charge = _exact_usd(amount)
-                over_session_cap = session_total + charge > _exact_usd(session_cap)
+                with _ledger_decimal():
+                    charge = _exact_usd(amount)
+                    over_session_cap = (
+                        session_total + charge > _exact_usd(session_cap)
+                    )
+                    over_daily_cap = daily_total + charge > _exact_usd(daily_cap)
                 if over_session_cap and not session_lockout:
                     conn.execute("ROLLBACK")
                     return refused
@@ -525,7 +577,7 @@ class CostLedger:
                     )
                     conn.execute("COMMIT")
                     return refused
-                if daily_total + charge > _exact_usd(daily_cap):
+                if over_daily_cap:
                     conn.execute("ROLLBACK")
                     return refused
                 if bucket is not None:

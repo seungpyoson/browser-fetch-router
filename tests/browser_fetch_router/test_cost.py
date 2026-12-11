@@ -1,3 +1,4 @@
+import decimal
 import multiprocessing
 import sqlite3
 import stat
@@ -1318,6 +1319,115 @@ def test_cap_counts_are_exact_for_any_sqlite_sum(
     assert reserve(last_session) is False
     with closing(sqlite3.connect(db_path)) as conn:
         assert conn.execute("SELECT COUNT(*) FROM costs").fetchone() == (cap_rows,)
+
+
+def _parallel_ledger_with_rows(tmp_path, monkeypatch, *, scope, rows):
+    """A ledger holding `rows` Parallel rows of $0.001 today, in session s1
+    (scope "session") or one other session each (scope "day"), and a
+    `reserve(session_id)` that applies Parallel's real caps."""
+    from contextlib import closing
+
+    from browser_fetch_router.read_web import (
+        PARALLEL_COST_POOL,
+        PARALLEL_DAILY_COST_CAP_USD,
+        PARALLEL_EXTRACT_COST_USD,
+        PARALLEL_SESSION_COST_CAP_USD,
+    )
+
+    db_path = tmp_path / "cost.db"
+    ledger = CostLedger(db_path)
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.executemany(
+            "INSERT INTO costs VALUES (?, ?, ?, 'parallel', 0.001, 't')",
+            [
+                (f"row-{index}", "s1" if scope == "session" else f"other-{index}", _LEDGER_DAY)
+                for index in range(rows)
+            ],
+        )
+    _set_cost_wall_clock(monkeypatch, _AFTER_MIDNIGHT)
+
+    def reserve(session_id):
+        return ledger.reserve(
+            session_id,
+            "parallel",
+            PARALLEL_EXTRACT_COST_USD,
+            request_cap=PARALLEL_EXTRACT_COST_USD,
+            session_cap=PARALLEL_SESSION_COST_CAP_USD,
+            daily_cap=PARALLEL_DAILY_COST_CAP_USD,
+            pool=PARALLEL_COST_POOL,
+            session_lockout=False,
+        )
+
+    return db_path, ledger, reserve
+
+
+@pytest.mark.parametrize(
+    "caller_context",
+    [
+        {"prec": 2},
+        {"prec": 2, "rounding": decimal.ROUND_CEILING},
+        {"prec": 1, "rounding": decimal.ROUND_FLOOR},
+    ],
+    ids=["prec2", "prec2-round-ceiling", "prec1-round-floor"],
+)
+@pytest.mark.parametrize(
+    ("scope", "cap_rows"),
+    [("session", 50), ("day", 500)],
+)
+def test_cap_counts_hold_under_any_caller_decimal_context(
+    tmp_path,
+    monkeypatch,
+    caller_context,
+    scope,
+    cap_rows,
+):
+    """Finding: the ledger summed in the calling thread's decimal context.
+    Under `localcontext(prec=2)` 500 rows of $0.001 summed to $0.10 and a
+    501st call was admitted; rounding up refuses calls under the cap and
+    rounding down admits calls over it. The caps are exactly 50 and 500
+    calls in any caller context, and the caller's context is left as it
+    was."""
+    from contextlib import closing
+
+    db_path, _ledger, reserve = _parallel_ledger_with_rows(
+        tmp_path, monkeypatch, scope=scope, rows=cap_rows - 1
+    )
+    last_session = "s1" if scope == "session" else "last"
+
+    with decimal.localcontext(**caller_context) as caller:
+        assert reserve(last_session)
+        assert reserve(last_session) is False
+        assert caller.prec == caller_context["prec"]
+        assert caller.rounding == caller_context.get("rounding", decimal.ROUND_HALF_EVEN)
+        assert not caller.flags[decimal.Inexact]
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM costs").fetchone() == (cap_rows,)
+
+
+def test_a_ledger_total_that_would_lose_a_digit_fails_closed(tmp_path, monkeypatch):
+    """Inexact is trapped: a total the ledger context cannot hold exactly
+    refuses the reservation instead of being rounded. Real amounts never
+    need that many digits (see `_LEDGER_DECIMAL_CONTEXT`), so a two-digit
+    ledger context stands in: the first 100 rows sum to $0.10, and the
+    101st needs a third digit."""
+    from browser_fetch_router import cost
+
+    narrow = cost._LEDGER_DECIMAL_CONTEXT.copy()
+    narrow.prec = 2
+    monkeypatch.setattr(cost, "_LEDGER_DECIMAL_CONTEXT", narrow)
+    db_path, ledger, reserve = _parallel_ledger_with_rows(
+        tmp_path, monkeypatch, scope="day", rows=101
+    )
+    before = _rows(db_path)
+
+    with pytest.raises(cost.CostStoreUnavailable) as raised:
+        reserve("last")
+
+    assert raised.value.reason == "ledger_unavailable"
+    assert _rows(db_path) == before
+    assert not ledger.mirror_path.exists()
+    with pytest.raises(cost.CostStoreUnavailable):
+        ledger.daily_total(_LEDGER_DAY)
 
 
 # --- Lock contention is retryable, not a repair -------------------------------
