@@ -47,6 +47,9 @@ public content:
 - `insufficient_content` for true empty or low-value extraction results;
 - `quota_or_key_missing` when paid fallback would be required but the caller did
   not opt in or no provider key is configured;
+- `rate_limited / parallel_local_rate_limited` and
+  `cost_cap_exceeded / parallel_cost_cap_exceeded` when the local Parallel
+  limits refuse a paid call (see Paid Fallback);
 - `provider_unavailable` and `rate_limited` for provider-side failures.
 
 Browser-required statuses must point to `interactive-browser` through
@@ -101,6 +104,66 @@ free provider result is `insufficient_content`. It must not run unless the user
 passes `--allow-paid` and the configured cost policy allows the request. API
 keys must be supplied through documented environment variables only; they must
 not appear in docs, adapters, tests, logs, or issues.
+
+The cost policy is enforced in the shared CLI before any paid request:
+
+- The caller's session id is checked first: `BFR_SESSION_ID` must be set,
+  one id per task, reused for every call in that task. When it is unset the
+  CLI would generate an id for its own process, which would give every call
+  a fresh session cap, so the paid call is refused instead with
+  `usage_error / parallel_session_id_missing` (`error.env` is
+  `BFR_SESSION_ID`, exit code 64) without touching the key, the rate limit
+  or the ledger. Free routes do not need it.
+- `PARALLEL_API_KEY` is checked next. A missing or malformed key returns
+  `quota_or_key_missing / parallel_key_missing` without touching the rate
+  limit or the ledger.
+- A rate limit shared by every process that uses the same state directory,
+  `$HOME/.local/state/browser-fetch-router` (the `parallel` token bucket in
+  the cost store there). It is not machine-wide: processes with a different
+  `HOME` each get their own bucket, and their own caps below. The bucket
+  holds 10 tokens and refills continuously at one token every 6 seconds, so
+  a full bucket allows a burst of 10 calls and then one call every 6
+  seconds: up to about 20 calls in the first minute, then about 10 per
+  minute. An empty bucket returns `rate_limited / parallel_local_rate_limited`
+  with `retry_after_seconds`.
+- Each call is recorded in the cost ledger at $0.001 against the caller's
+  session id: one URL at Parallel's listed $1 per 1,000 URLs, a price
+  reported by a web search on 2026-12-10 and not verified against Parallel's
+  billing. Caps: $0.05 per session and $0.50 per UTC day across all sessions
+  in the same state directory. At the recorded price these are in effect
+  call-count caps, exactly 50 calls per session and 500 calls per day,
+  whatever Parallel actually bills. A refused reservation returns
+  `cost_cap_exceeded / parallel_cost_cap_exceeded`.
+- The daily cap counts calls by the UTC day they are approved, not the day
+  their request goes out. The ledger approves a call, then the request is
+  sent; a call approved just before 00:00 UTC and sent just after it counts
+  against the earlier day. No approval day exceeds 500 calls, but the
+  requests sent within one calendar day can exceed 500 by the calls in
+  flight at midnight (501 for a single caller). This is inherent to
+  approving before sending and is not prevented.
+- Parallel's ledger rows form their own budget: hosted-browser spend does not
+  count toward them, and reaching the Parallel cap does not lock the session
+  out of hosted browsers.
+- Parallel does not honour hosted-browser lockouts. A session that hosted
+  browsers have locked out of paid calls (after a hosted session-cap breach,
+  a provider overrun or a failed cost record) can still make Parallel calls,
+  up to Parallel's own caps.
+- The rate token and the ledger row are taken in one transaction, caps first.
+  An attempt refused by either control spends no token and writes no row.
+- A dispatched call keeps its ledger row even when it fails, because whether a
+  failed request is billed is unknown.
+- If the rate limiter or ledger cannot be read, or the `cost.jsonl` audit
+  mirror cannot be written (including when another writer holds its lock for
+  more than about 2 seconds), the reservation is rolled back and no paid call
+  is made: `tool_setup_failed / parallel_cost_controls_unavailable`.
+  `error.reason` is `mirror_lock_timeout` or `ledger_busy` when another
+  process held a lock, including the cost store's initialization lock
+  (retry later), and `mirror_io_error` or `ledger_unavailable` when local
+  state needs repair, as for interactive-browser's
+  `hosted_cost_controls_unavailable`.
+- A rate-limit refusal keeps the bucket's refill state, so after a clock
+  correction the returned `retry_after_seconds` is accurate.
+- A cached Parallel result makes no new call and records nothing.
 
 The Parallel call uses the current Extract API contract:
 

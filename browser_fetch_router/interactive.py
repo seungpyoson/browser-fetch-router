@@ -3,19 +3,28 @@ from __future__ import annotations
 import importlib
 import os
 import re
+import sqlite3
 from decimal import Decimal, InvalidOperation
 from math import isfinite
 from typing import Any
 
-from browser_fetch_router.cost import CostLedger
+from browser_fetch_router.cost import (
+    CostControlsFailureReason,
+    CostLedger,
+    CostStoreUnavailable,
+    cost_controls_failure_reason,
+)
 from browser_fetch_router.env_allowlist import provider_env
 from browser_fetch_router.paths import state_dir
 from browser_fetch_router.schema import envelope
-from browser_fetch_router.session import current_session_id
+from browser_fetch_router.session import current_session_id, is_caller_session_id
 
 HOSTED_BROWSER_DEFAULT_COST_USD = 0.25
 HOSTED_BROWSER_DEFAULT_DAILY_COST_USD = 5.0
 HOSTED_BROWSER_DAILY_COST_CAP_ENV = "BFR_HOSTED_BROWSER_DAILY_COST_CAP_USD"
+# Hosted browsers share one budget. Other paid providers (read-web's
+# Parallel fallback) keep their own rows out of these session/daily totals.
+HOSTED_BROWSER_COST_POOL = frozenset({"browserbase", "browser-use-cloud"})
 
 _PROVIDER_CAPABILITIES: tuple[dict[str, Any], ...] = (
     {
@@ -242,6 +251,7 @@ def _reserve_hosted_cost(
         request_cap=request_cap,
         session_cap=request_cap,
         daily_cap=daily_cap,
+        pool=HOSTED_BROWSER_COST_POOL,
     )
 
 
@@ -314,25 +324,75 @@ def _hosted_limits(max_cost_usd: float) -> tuple[float, float, dict[str, Any] | 
     return cost_cap, daily_cap, None
 
 
+def _hosted_cost_controls_unavailable(
+    provider: str,
+    session_id: str,
+    reason: CostControlsFailureReason,
+) -> dict[str, Any]:
+    return envelope(
+        command="interactive-browser",
+        status="tool_setup_failed",
+        provider=provider,
+        error={
+            "code": "hosted_cost_controls_unavailable",
+            "message": "Hosted browser cost ledger is unavailable; no paid call was made.",
+        },
+        evidence={"provider": provider, "session_id": session_id, "reason": reason},
+    )
+
+
+def _hosted_session_id_or_error() -> str | dict[str, Any]:
+    """The caller's BFR_SESSION_ID, or the usage-error envelope that stops
+    the hosted call before the ledger is touched. Hosted spend is capped
+    per session, so an id generated for this process (one per CLI call)
+    is refused like a missing one."""
+    session_id = current_session_id(optional=True)
+    if session_id is not None and is_caller_session_id(session_id):
+        return session_id
+    return envelope(
+        command="interactive-browser",
+        status="usage_error",
+        error={
+            "code": "hosted_session_id_missing",
+            "message": (
+                "Hosted-browser spend is capped per session: set BFR_SESSION_ID "
+                "to one id per task and reuse it for every call in that task"
+            ),
+            "env": "BFR_SESSION_ID",
+        },
+    )
+
+
 def _reserve_hosted_or_error(
     *,
     provider: str,
     session_id: str,
     cost_cap: float,
     daily_cap: float,
-) -> tuple[CostLedger, str | bool, dict[str, Any] | None]:
-    ledger = CostLedger(state_dir() / "cost.db")
-    reservation = _reserve_hosted_cost(
-        ledger,
-        session_id,
-        provider,
-        cost_cap,
-        request_cap=cost_cap,
-        daily_cap=daily_cap,
-    )
-    if reservation:
-        return ledger, reservation, None
-    return ledger, reservation, _cost_cap_exceeded(
+) -> tuple[CostLedger, str] | dict[str, Any]:
+    """Reserve the hosted call's cost: `(ledger, audit_id)`, or the
+    envelope that stops the call.
+
+    Fails closed: if the ledger cannot be opened or the reservation cannot
+    be recorded (including a `cost.jsonl` mirror lock that is not freed in
+    time), the reservation is rolled back and no provider is dispatched."""
+    try:
+        ledger = CostLedger(state_dir() / "cost.db")
+        reservation = _reserve_hosted_cost(
+            ledger,
+            session_id,
+            provider,
+            cost_cap,
+            request_cap=cost_cap,
+            daily_cap=daily_cap,
+        )
+    except (CostStoreUnavailable, sqlite3.Error, OSError) as exc:
+        return _hosted_cost_controls_unavailable(
+            provider, session_id, cost_controls_failure_reason(exc)
+        )
+    if isinstance(reservation, str):
+        return ledger, reservation
+    return _cost_cap_exceeded(
         provider=provider,
         session_id=session_id,
         max_cost_usd=cost_cap,
@@ -439,15 +499,18 @@ def _run_browserbase(
     cost_cap, daily_cap, limit_error = _hosted_limits(max_cost_usd)
     if limit_error:
         return limit_error
-    session_id = current_session_id()
-    ledger, reservation, reserve_error = _reserve_hosted_or_error(
+    session_id = _hosted_session_id_or_error()
+    if isinstance(session_id, dict):
+        return session_id
+    reserved = _reserve_hosted_or_error(
         provider="browserbase",
         session_id=session_id,
         cost_cap=cost_cap,
         daily_cap=daily_cap,
     )
-    if reserve_error:
-        return reserve_error
+    if isinstance(reserved, dict):
+        return reserved
+    ledger, reservation = reserved
     try:
         browserbase_stagehand = importlib.import_module(
             "browser_fetch_router.providers.browserbase_stagehand"
@@ -502,15 +565,18 @@ def _run_cloud(
     cost_cap, daily_cap, limit_error = _hosted_limits(max_cost_usd)
     if limit_error:
         return limit_error
-    session_id = current_session_id()
-    ledger, reservation, reserve_error = _reserve_hosted_or_error(
+    session_id = _hosted_session_id_or_error()
+    if isinstance(session_id, dict):
+        return session_id
+    reserved = _reserve_hosted_or_error(
         provider="browser-use-cloud",
         session_id=session_id,
         cost_cap=cost_cap,
         daily_cap=daily_cap,
     )
-    if reserve_error:
-        return reserve_error
+    if isinstance(reserved, dict):
+        return reserved
+    ledger, reservation = reserved
     try:
         from browser_fetch_router.providers import browser_use_cloud
 

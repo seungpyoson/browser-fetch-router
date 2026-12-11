@@ -390,6 +390,7 @@ def test_read_web_paid_fallback_uses_parallel_extract_v1_response(monkeypatch, t
     payload = module.read_web(
         "https://example.com/article",
         allow_paid=True,
+        session_id="test-session",
         no_cache=True,
         http_client_factory=lambda provider: (
             client if provider == "parallel" else object()
@@ -450,6 +451,7 @@ def test_read_web_paid_fallback_uses_parallel_specific_default_timeout(monkeypat
     payload = module.read_web(
         "https://example.com/article",
         allow_paid=True,
+        session_id="test-session",
         no_cache=True,
     )
 
@@ -710,6 +712,25 @@ def test_parallel_extract_maps_missing_key_without_request(monkeypatch):
     assert result["status"] == "quota_or_key_missing"
     assert result["error"] == {"code": "parallel_key_missing"}
     assert client.requests == []
+
+
+def test_parallel_extract_sends_passed_key_without_reading_env(monkeypatch):
+    monkeypatch.setenv("PARALLEL_API_KEY", "env-key-not-sent")
+
+    def env_read(*_args, **_kwargs):
+        raise AssertionError("passed api_key still read the environment")
+
+    monkeypatch.setattr(parallel, "require_key", env_read)
+    client = _RequestClient(_Response(429, "{}"))
+
+    parallel.fetch(
+        "https://example.com/article",
+        {"allow_paid": True, "http_client": client},
+        api_key="validated-key",
+    )
+
+    assert len(client.requests) == 1
+    assert client.requests[0]["extra_headers"]["x-api-key"] == "validated-key"
 
 
 def test_parallel_extract_maps_rate_limit(monkeypatch):

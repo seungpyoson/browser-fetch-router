@@ -40,9 +40,13 @@ Local mode is hidden from daily-use discovery until it has an end-to-end impleme
 
 ## Acceptance Commands
 
+Hosted calls need the caller's `BFR_SESSION_ID` (`session_id` below: one id
+per task, reused for every call in it), or they are refused with
+`usage_error` / `hosted_session_id_missing` (exit code 64):
+
 ```bash
-BROWSER_USE_API_KEY=... browser-fetch-router interactive-browser "Open https://example.com and report the page title" --provider cloud --allow-hosted-browser --max-steps 10 --max-cost-usd 0.25 --json
-BROWSERBASE_API_KEY=... browser-fetch-router interactive-browser "Open https://example.com and report the page title" --provider browserbase --allow-hosted-browser --max-steps 10 --max-cost-usd 0.25 --json
+BFR_SESSION_ID="$session_id" BROWSER_USE_API_KEY=... browser-fetch-router interactive-browser "Open https://example.com and report the page title" --provider cloud --allow-hosted-browser --max-steps 10 --max-cost-usd 0.25 --json
+BFR_SESSION_ID="$session_id" BROWSERBASE_API_KEY=... browser-fetch-router interactive-browser "Open https://example.com and report the page title" --provider browserbase --allow-hosted-browser --max-steps 10 --max-cost-usd 0.25 --json
 browser-fetch-router schema --json
 ```
 

@@ -794,6 +794,60 @@ def test_cloud_default_daily_cap_allows_fresh_session_after_prior_cost(tmp_path,
     assert ledger.session_total("bfr-cloud-day-b") == pytest.approx(0.18)
 
 
+def test_cloud_cost_guard_ignores_parallel_spend_in_same_session(tmp_path, monkeypatch):
+    """A read-web Parallel row in the same BFR_SESSION_ID must not push the
+    hosted reservation over its session cap or lock the session out."""
+    from browser_fetch_router import interactive
+    from browser_fetch_router.cost import CostLedger
+    from browser_fetch_router.providers import browser_use_cloud
+
+    calls = []
+
+    def fake_run_task(**kwargs):
+        calls.append(kwargs)
+        return {
+            "status": "ok",
+            "provider": "browser-use-cloud",
+            "content_markdown": "Page title: Example Domain",
+            "evidence": {
+                "provider": "browser-use-cloud",
+                "session_id": "remote-1",
+                "remote_status": "stopped",
+                "step_count": 1,
+                "total_cost_usd": "0.18",
+            },
+        }
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("BFR_SESSION_ID", "bfr-shared-task")
+    monkeypatch.setenv("BROWSER_USE_API_KEY", "bu_secret")
+    monkeypatch.setattr(browser_use_cloud, "run_task", fake_run_task)
+
+    ledger = CostLedger(tmp_path / ".local" / "state" / "browser-fetch-router" / "cost.db")
+    assert ledger.reserve(
+        "bfr-shared-task",
+        "parallel",
+        0.001,
+        request_cap=0.001,
+        session_cap=0.05,
+        daily_cap=0.5,
+        pool=frozenset({"parallel"}),
+        session_lockout=False,
+    )
+
+    result = interactive.run_interactive_browser(
+        "Open https://example.com and report the page title",
+        provider="cloud",
+        allow_hosted_browser=True,
+        max_cost_usd=0.25,
+    )
+
+    assert result["status"] == "ok"
+    assert len(calls) == 1
+    assert not ledger.is_paid_disabled("bfr-shared-task")
+    assert ledger.session_total("bfr-shared-task") == pytest.approx(0.181)
+
+
 def test_cloud_configured_daily_cap_blocks_cross_session_call_before_provider(tmp_path, monkeypatch):
     from browser_fetch_router import interactive
     from browser_fetch_router.cost import CostLedger
@@ -971,3 +1025,228 @@ def test_cloud_failed_provider_result_still_enforces_reported_overrun(tmp_path, 
     assert result["evidence"]["reported_total_cost_usd"] == "0.31"
     ledger = CostLedger(tmp_path / ".local" / "state" / "browser-fetch-router" / "cost.db")
     assert ledger.is_paid_disabled("bfr-cloud-failed-overrun")
+
+
+@pytest.mark.parametrize(
+    ("broken", "reason"),
+    [
+        ("mirror_locked", "mirror_lock_timeout"),
+        ("ledger_locked", "ledger_busy"),
+        ("init_locked", "ledger_busy"),
+        ("mirror", "mirror_io_error"),
+        ("mirror_fifo", "mirror_io_error"),
+        ("ledger", "ledger_unavailable"),
+    ],
+)
+@pytest.mark.parametrize("provider", ["browserbase", "cloud"])
+def test_hosted_cost_controls_unavailable_blocks_dispatch(
+    tmp_path,
+    monkeypatch,
+    fail_if_blocked,
+    provider,
+    broken,
+    reason,
+):
+    import fcntl
+    import os
+    import sqlite3
+    from contextlib import closing
+
+    from browser_fetch_router import cost, interactive
+    from browser_fetch_router.paths import state_dir
+    from browser_fetch_router.providers import browser_use_cloud
+
+    calls = []
+
+    def fake_run_task(**kwargs):
+        calls.append(kwargs)
+        return {"status": "ok", "provider": provider, "evidence": {}}
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("BFR_SESSION_ID", "bfr-hosted-broken")
+    monkeypatch.setenv("BROWSERBASE_API_KEY", "bb_secret")
+    monkeypatch.setenv("BROWSER_USE_API_KEY", "bu_secret")
+    monkeypatch.setitem(
+        sys.modules,
+        "browser_fetch_router.providers.browserbase_stagehand",
+        types.SimpleNamespace(run_task=fake_run_task),
+    )
+    monkeypatch.setattr(browser_use_cloud, "run_task", fake_run_task)
+
+    mirror = state_dir() / "cost.jsonl"
+    holder = None
+    db_holder = None
+    init_holder = None
+    if broken == "ledger_locked":
+        # Another writer holds the cost.db write lock past the busy timeout,
+        # shortened here from the 10 s default for the reservation only.
+        real_connect = cost._connect
+
+        def short_busy_connect(path, *, timeout_seconds=0.05, deadline_monotonic=None):
+            return real_connect(
+                path,
+                timeout_seconds=timeout_seconds,
+                deadline_monotonic=deadline_monotonic,
+            )
+
+        cost.CostLedger(state_dir() / "cost.db")
+        db_holder = sqlite3.connect(state_dir() / "cost.db", isolation_level=None)
+        db_holder.execute("BEGIN IMMEDIATE")
+        monkeypatch.setattr(cost, "_connect", short_busy_connect)
+    elif broken == "init_locked":
+        # Another process holds the store's init lock past the deadline,
+        # shortened here from the 10 s default.
+        from browser_fetch_router.paths import SentinelLock
+
+        real_init = cost._initialize_cost_store
+        monkeypatch.setattr(
+            cost,
+            "_initialize_cost_store",
+            lambda path: real_init(path, timeout_seconds=0.05),
+        )
+        init_holder = SentinelLock(state_dir() / ".cost.db.init.lock")
+        init_holder.__enter__()
+    elif broken == "mirror_locked":
+        # Another writer holds the cost.jsonl flock past the bounded wait.
+        # flock conflicts between separate open file descriptions, so a
+        # second fd in this process stands in for it.
+        mirror.parent.mkdir(parents=True, exist_ok=True)
+        mirror.write_bytes(b"")
+        monkeypatch.setattr(cost, "MIRROR_LOCK_TIMEOUT_SECONDS", 0.05)
+        holder = os.open(mirror, os.O_RDWR)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+    elif broken == "mirror":
+        # A directory where the audit mirror belongs makes the durable
+        # append fail with a real OSError after the row is inserted.
+        mirror.mkdir(parents=True)
+    elif broken == "mirror_fifo":
+        # A FIFO with no reader: a blocking open for writing would wait
+        # forever while the cost.db write lock is held.
+        mirror.parent.mkdir(parents=True, exist_ok=True)
+        os.mkfifo(mirror, 0o600)
+    else:
+        def unavailable(*_args, **_kwargs):
+            raise cost.CostStoreUnavailable("ledger_unavailable")
+
+        monkeypatch.setattr(interactive, "CostLedger", unavailable)
+
+    try:
+        with fail_if_blocked():
+            result = interactive.run_interactive_browser(
+                "Open https://example.com and report the page title",
+                provider=provider,
+                allow_hosted_browser=True,
+                max_cost_usd=0.25,
+            )
+    finally:
+        if holder is not None:
+            os.close(holder)
+        if init_holder is not None:
+            init_holder.__exit__(None, None, None)
+        if db_holder is not None:
+            db_holder.execute("ROLLBACK")
+            db_holder.close()
+
+    expected_provider = "browserbase" if provider == "browserbase" else "browser-use-cloud"
+    assert result["status"] == "tool_setup_failed"
+    assert result["error"]["code"] == "hosted_cost_controls_unavailable"
+    assert result["evidence"] == {
+        "provider": expected_provider,
+        "session_id": "bfr-hosted-broken",
+        "reason": reason,
+    }
+    assert calls == []
+    db_path = state_dir() / "cost.db"
+    if db_path.exists():
+        with closing(sqlite3.connect(db_path)) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM costs").fetchone()[0] == 0
+    else:
+        # The store was never opened: replaced, or its init lock held.
+        assert broken in {"ledger", "init_locked"}
+
+
+def _install_fake_hosted_providers(monkeypatch, calls):
+    from browser_fetch_router.providers import browser_use_cloud
+
+    def fake_run_task(**kwargs):
+        calls.append(kwargs)
+        return {"status": "ok", "provider": "fake", "evidence": {}}
+
+    monkeypatch.setenv("BROWSERBASE_API_KEY", "bb_secret")
+    monkeypatch.setenv("BROWSER_USE_API_KEY", "bu_secret")
+    monkeypatch.setitem(
+        sys.modules,
+        "browser_fetch_router.providers.browserbase_stagehand",
+        types.SimpleNamespace(run_task=fake_run_task),
+    )
+    monkeypatch.setattr(browser_use_cloud, "run_task", fake_run_task)
+
+
+@pytest.mark.parametrize("session", ["unset", "generated"])
+@pytest.mark.parametrize("provider", ["browserbase", "cloud"])
+def test_hosted_browser_requires_callers_session_id(
+    tmp_path, monkeypatch, provider, session
+):
+    """Hosted spend is capped per session. Without the caller's
+    BFR_SESSION_ID (unset, or an id generated earlier in this process,
+    which names one CLI call) the hosted call is refused with a usage error
+    naming BFR_SESSION_ID before the ledger is touched."""
+    import os
+
+    from browser_fetch_router import interactive
+    from browser_fetch_router.paths import state_dir
+    from browser_fetch_router.session import current_session_id
+
+    calls = []
+    monkeypatch.setenv("HOME", str(tmp_path))
+    _install_fake_hosted_providers(monkeypatch, calls)
+    if session == "generated":
+        generated = current_session_id()
+        assert os.environ["BFR_SESSION_ID"] == generated
+
+    result = interactive.run_interactive_browser(
+        "Open https://example.com and report the page title",
+        provider=provider,
+        allow_hosted_browser=True,
+        max_steps=3,
+        max_duration_sec=30,
+        max_cost_usd=0.25,
+    )
+
+    assert result["status"] == "usage_error"
+    assert result["error"]["code"] == "hosted_session_id_missing"
+    assert result["error"]["env"] == "BFR_SESSION_ID"
+    assert calls == []
+    assert not (state_dir() / "cost.db").exists()
+    assert not (state_dir() / "cost.jsonl").exists()
+
+
+def test_cli_hosted_browser_without_session_id_is_usage_error(
+    tmp_path, monkeypatch, capsys
+):
+    import json
+
+    from browser_fetch_router import cli
+    from browser_fetch_router.paths import state_dir
+    from browser_fetch_router.status import STATUS_EXIT_CODES
+
+    calls = []
+    monkeypatch.setenv("HOME", str(tmp_path))
+    _install_fake_hosted_providers(monkeypatch, calls)
+
+    rc = cli.main([
+        "interactive-browser",
+        "Open https://example.com and report the page title",
+        "--provider", "browserbase",
+        "--allow-hosted-browser",
+        "--max-cost-usd", "0.25",
+        "--json",
+    ])
+
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == STATUS_EXIT_CODES["usage_error"]
+    assert payload["status"] == "usage_error"
+    assert payload["error"]["code"] == "hosted_session_id_missing"
+    assert payload["error"]["env"] == "BFR_SESSION_ID"
+    assert calls == []
+    assert not (state_dir() / "cost.db").exists()

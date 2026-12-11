@@ -4,11 +4,12 @@ import errno
 import fcntl
 import json
 import os
+import stat
 import tempfile
 import time
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 
 def home() -> Path:
@@ -63,6 +64,44 @@ def write_all(fd: int, data: bytes) -> None:
         view = view[n:]
 
 
+class AppendLockTimeout(TimeoutError):
+    """`append_durable_line` did not get the file's flock before its
+    deadline; nothing was written. Its own type, so callers can tell a
+    lock held by another writer (retry later) from any other OSError
+    without reading the message."""
+
+    def __init__(self) -> None:
+        super().__init__("append_lock_timeout")
+
+
+def _flock_exclusive(
+    fd: int,
+    deadline: float | None,
+    *,
+    on_timeout: Callable[[], TimeoutError],
+) -> None:
+    """Take an exclusive flock on `fd`.
+
+    With `deadline` None, block until the lock is free. Otherwise retry
+    a non-blocking flock until the `time.monotonic()` deadline and raise
+    `on_timeout()` once it passes.
+    """
+    if deadline is None:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except OSError as exc:
+            if exc.errno not in {errno.EACCES, errno.EAGAIN}:
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise on_timeout() from None
+            time.sleep(min(0.01, remaining))
+
+
 class SentinelLock:
     """fcntl.flock around a sentinel file kept SEPARATE from the data file.
 
@@ -99,20 +138,11 @@ class SentinelLock:
                 deadline = time.monotonic() + max(0.0, self.timeout_seconds)
             else:
                 deadline = None
-            if deadline is None:
-                fcntl.flock(self._fd, fcntl.LOCK_EX)
-            else:
-                while True:
-                    try:
-                        fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        break
-                    except OSError as exc:
-                        if exc.errno not in {errno.EACCES, errno.EAGAIN}:
-                            raise
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            raise TimeoutError("sentinel_lock_timeout") from None
-                        time.sleep(min(0.01, remaining))
+            _flock_exclusive(
+                self._fd,
+                deadline,
+                on_timeout=lambda: TimeoutError("sentinel_lock_timeout"),
+            )
         except BaseException:
             os.close(self._fd)
             self._fd = None
@@ -221,7 +251,13 @@ def backup_corrupt_file(path: Path) -> None:
         pass
 
 
-def append_durable_line(path: Path, line: bytes, *, mode: int = 0o600) -> None:
+def append_durable_line(
+    path: Path,
+    line: bytes,
+    *,
+    mode: int = 0o600,
+    lock_timeout_seconds: float | None = None,
+) -> None:
     """Atomically append `line` to `path` with crash-safe durability.
 
     Single source of truth for the append-only JSONL writer pattern in
@@ -256,8 +292,20 @@ def append_durable_line(path: Path, line: bytes, *, mode: int = 0o600) -> None:
          operator-managed permissions intentionally widened (e.g.,
          a logging-group setup).
 
+      I. Regular file only — the open never blocks, and only a regular
+         file is written. A symlink at `path` is followed: one to a
+         regular file is written through, one to anything else is
+         refused like that thing. A FIFO, device, socket or directory
+         raises `OSError` at once and nothing is written.
+
     The line bytes MUST end with `\\n`. Caller's responsibility to
     encode and terminate; the helper does not append separators.
+
+    `lock_timeout_seconds` bounds the wait for the flock. None (the
+    default) waits as long as it takes. With a bound, a writer that
+    cannot get the lock in time raises `AppendLockTimeout` (a
+    `TimeoutError`, so an `OSError`) and writes nothing; use it when the
+    caller holds another lock that other processes wait on.
 
     Class fix for r15-01. Replaces inlined `os.open + flock + write_all
     + close` blocks at audit.append_audit and cost.CostLedger._mirror —
@@ -266,11 +314,33 @@ def append_durable_line(path: Path, line: bytes, *, mode: int = 0o600) -> None:
     `test_no_adhoc_persistent_writes` fails the build for any production
     `os.open(O_APPEND)` outside `paths.py`.
     """
+    deadline = (
+        None
+        if lock_timeout_seconds is None
+        else time.monotonic() + max(0.0, lock_timeout_seconds)
+    )
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, mode)
+    # Invariant I. A blocking open of a FIFO for writing waits for a reader,
+    # possibly forever, before the bounded flock wait even starts, while
+    # the caller may hold a lock other processes wait on. O_NONBLOCK makes
+    # that open fail at once (ENXIO when nothing reads). The fstat check
+    # then refuses anything else that is not a regular file (a FIFO with a
+    # reader, a device). A symlink is followed, as users point logs at
+    # other files (e.g. for log shipping); what it points to gets the same
+    # two checks, so a symlink to a FIFO is refused just as quickly.
+    fd = os.open(
+        path,
+        os.O_CREAT | os.O_APPEND | os.O_WRONLY | os.O_NONBLOCK,
+        mode,
+    )
     locked = False
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "append target is not a regular file")
+        # Back to blocking mode, so writes and fsync behave as they did
+        # with a plain open.
+        os.set_blocking(fd, True)
+        _flock_exclusive(fd, deadline, on_timeout=AppendLockTimeout)
         locked = True
         write_all(fd, line)
         # Durability: bytes must be on disk before we drop the lock.

@@ -41,6 +41,13 @@ Lock-sentinel files (`.approvals.lock`, `sessions/.<sid>.lock`, etc.) are
 NOT a store shape — they hold no data. They only need flock semantics +
 0o600 mode, which `SentinelLock` provides.
 
+Lock order for the cost store: the `cost.db` write lock (`BEGIN IMMEDIATE`)
+first, then the `cost.jsonl` flock, never the reverse. A reservation writes
+its mirror line while it holds the `cost.db` write lock, so that flock wait
+is bounded (`cost.MIRROR_LOCK_TIMEOUT_SECONDS`), and its open never blocks
+(invariant I); on timeout or refusal the reservation is rolled back and no
+paid call is made.
+
 ## Invariants
 
 Each invariant has a single-letter ID for cross-referencing. The applicable
@@ -56,6 +63,7 @@ column shows which shapes the invariant applies to.
 | **F** | Backup-on-corruption — corrupt or wrong-shape data (top-level OR nested-record-shape) is renamed to `<name>.corrupt-<UTC-stamp>` for forensic recovery via the `paths.backup_corrupt_file` SSOT | r9 + r14 (top-level); round-17 Class G (nested cache record) | ✅ | n/a | n/a |
 | **G** | Schema versioning (optional) — readers reject obsolete schemas cleanly | round-3 cache schema bump | optional | optional | ✅ |
 | **H** | Bounded growth (operator concern) — files do not grow without bound; rotation is operator-managed unless a TTL applies | exhausted disks lock the user out | TTL (cache); known unbounded (approvals, registry) | known unbounded; rotate externally | DELETE policy |
+| **I** | Regular file only — an append log is opened without blocking (`O_NONBLOCK`), then written only if `fstat` shows a regular file; a FIFO, device, socket or directory at the path fails the write at once with `OSError`. A symlink is followed: to a regular file it is written through (e.g. a log pointed elsewhere for shipping), to anything else it fails like its target | a FIFO with no reader blocked the open forever, while the reservation held the `cost.db` write lock | n/a | ✅ | n/a |
 
 ## Store inventory
 
@@ -67,8 +75,8 @@ stores MUST be added here AND to `PERSISTENT_STORES` in the contract test.
 | approvals | `~/.config/browser-fetch-router/approvals.json` | Object | `approvals.add_approval`, `approvals.revoke_scope` | `approvals._load_unlocked` | A,B,D,E,F | ✅ |
 | session registry | `~/.local/state/browser-fetch-router/sessions/<sid>.json` | Object | `lifecycle.register_process` | `lifecycle._read_json` | A,B,D,E,F | ✅ |
 | cache entry | `~/.cache/browser-fetch-router/web/<hash[:2]>/<hash>.json` | Object | `cache.CacheStore.write` | `cache.CacheStore.read` | A,B,E,F,G,H(TTL) | ✅ |
-| audit log | `~/.local/state/browser-fetch-router/audit.jsonl` | Append | `audit.append_audit` | external tail | A,C,D,E | ✅ |
-| cost mirror | `~/.local/state/browser-fetch-router/cost.jsonl` | Append | `cost.CostLedger._mirror` | external tail | A,C,D,E | ✅ |
+| audit log | `~/.local/state/browser-fetch-router/audit.jsonl` | Append | `audit.append_audit` | external tail | A,C,D,E,I | ✅ |
+| cost mirror | `~/.local/state/browser-fetch-router/cost.jsonl` | Append | `cost.CostLedger._mirror` | external tail | A,C,D,E,I | ✅ |
 | cost ledger | `~/.local/state/browser-fetch-router/cost.db` | SQLite | `cost.CostLedger.{reserve,release}` | `cost.CostLedger.{session_total,daily_total}` | A,C,D,E,G | ✅ (registered round-17 — was previously unparametrized) |
 
 All stores satisfy all applicable invariants — every cell is ✅.
