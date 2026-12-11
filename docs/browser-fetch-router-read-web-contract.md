@@ -134,6 +134,13 @@ The cost policy is enforced in the shared CLI before any paid request:
   call-count caps, exactly 50 calls per session and 500 calls per day,
   whatever Parallel actually bills. A refused reservation returns
   `cost_cap_exceeded / parallel_cost_cap_exceeded`.
+- The daily cap counts calls by the UTC day they are approved, not the day
+  their request goes out. The ledger approves a call, then the request is
+  sent; a call approved just before 00:00 UTC and sent just after it counts
+  against the earlier day. No approval day exceeds 500 calls, but the
+  requests sent within one calendar day can exceed 500 by the calls in
+  flight at midnight (501 for a single caller). This is inherent to
+  approving before sending and is not prevented.
 - Parallel's ledger rows form their own budget: hosted-browser spend does not
   count toward them, and reaching the Parallel cap does not lock the session
   out of hosted browsers.

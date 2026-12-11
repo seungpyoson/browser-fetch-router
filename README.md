@@ -58,7 +58,11 @@ Even with `--allow-paid`, Parallel calls are rate limited: a burst of 10, then
 one call every 6 seconds. Each call is recorded in the cost ledger at $0.001,
 a price reported by a web search and not verified against Parallel's billing,
 against caps of $0.05 per session and $0.50 per UTC day; in effect the caps are
-50 calls per session and 500 calls per day. The rate limit and the caps are
+50 calls per session and 500 calls per day. The daily cap counts calls by the
+UTC day they are approved, not the day their request goes out: a call approved
+just before 00:00 UTC and sent just after it counts against the earlier day,
+so the requests sent within one calendar day can exceed 500 by the calls in
+flight at midnight (501 for a single caller). The rate limit and the caps are
 kept per state directory (`$HOME/.local/state/browser-fetch-router`), not per
 machine: processes with a different `HOME` each get their own. Parallel does
 not honour hosted-browser lockouts: a session that hosted browsers have locked

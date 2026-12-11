@@ -2333,8 +2333,9 @@ def test_cli_parallel_fallback_charges_the_callers_session_id(
 )
 def test_parallel_docs_state_the_real_scope_of_its_controls(doc):
     """The bucket and caps live in one state directory, not one machine; the
-    price behind the caps is unverified, so they are call counts; Parallel
-    ignores hosted-browser lockouts."""
+    price behind the caps is unverified, so they are call counts; the daily
+    cap counts calls by the UTC day they are approved, so a calendar day can
+    see more requests sent; Parallel ignores hosted-browser lockouts."""
     from pathlib import Path
 
     from browser_fetch_router.read_web import (
@@ -2354,6 +2355,11 @@ def test_parallel_docs_state_the_real_scope_of_its_controls(doc):
         "not verified against Parallel's billing",
         f"{session_calls} calls per session",
         f"{daily_calls} calls per day",
+        "The daily cap counts calls by the UTC day they are approved",
+        "a call approved just before 00:00 UTC and sent just after it counts "
+        "against the earlier day",
+        f"can exceed {daily_calls} by the calls in flight at midnight "
+        f"({daily_calls + 1} for a single caller)",
         "burst of 10",
         "one call every 6 seconds",
         "Parallel does not honour hosted-browser lockouts",
