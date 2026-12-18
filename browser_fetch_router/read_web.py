@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import errno
 import sqlite3
 import sys
 from pathlib import Path
@@ -21,7 +22,7 @@ from browser_fetch_router.env_allowlist import (
     provider_credential_state,
 )
 from browser_fetch_router.http_client import SideEffectPolicy
-from browser_fetch_router.paths import cache_dir, state_dir
+from browser_fetch_router.paths import StoragePermissionError, cache_dir, state_dir
 from browser_fetch_router.providers import fxtwitter as _fxtwitter
 from browser_fetch_router.providers import jina as _jina
 from browser_fetch_router.providers import parallel as _parallel
@@ -104,7 +105,25 @@ def read_web(
     }
 
     cache_root = cache_dir() / "web"
-    cache = None if no_cache else CacheStore(cache_root)
+    cache: CacheStore | None = None
+    if not no_cache:
+        try:
+            cache = CacheStore(cache_root)
+        except (PermissionError, FileExistsError, OSError) as exc:
+            if isinstance(exc, (PermissionError, FileExistsError)) or exc.errno in {
+                errno.EACCES,
+                errno.EPERM,
+                errno.EROFS,
+            }:
+                if strict_side_effects:
+                    raise StoragePermissionError(cache_root) from exc
+                sys.stderr.write(
+                    f"[bfr] warning: cache_disabled_permission_denied path={cache_root}: "
+                    f"{type(exc).__name__}\n"
+                )
+                cache = None
+            else:
+                raise
     if route == "jina-reader":
         mode_namespace = (
             JINA_AUTHENTICATED_CACHE_NAMESPACE
@@ -132,21 +151,56 @@ def read_web(
                 invoking_agent=invoking_agent,
             )
 
-    lock = InflightLock(cache_root, mode_key) if cache is not None else None
+    lock = None
+    if cache is not None:
+        try:
+            lock = InflightLock(cache_root, mode_key)
+        except (PermissionError, FileExistsError, OSError) as exc:
+            if isinstance(exc, (PermissionError, FileExistsError)) or exc.errno in {
+                errno.EACCES,
+                errno.EPERM,
+                errno.EROFS,
+            }:
+                if strict_side_effects:
+                    raise StoragePermissionError(cache_root) from exc
+                sys.stderr.write(
+                    f"[bfr] warning: inflight_lock_disabled_permission_denied path={cache_root}: "
+                    f"{type(exc).__name__}\n"
+                )
+                lock = None
+            else:
+                raise
     try:
         if lock is not None:
-            lock.acquire(timeout_seconds=5.0)
-            cached = _read_first_cached(cache, lookup_keys)
-            if cached is not None:
-                return _finalize(
-                    cached,
-                    normalized,
-                    route,
-                    max_chars,
-                    cached_hit=True,
-                    session_id=session_id,
-                    invoking_agent=invoking_agent,
-                )
+            try:
+                lock.acquire(timeout_seconds=5.0)
+            except (PermissionError, OSError) as exc:
+                if isinstance(exc, PermissionError) or exc.errno in {
+                    errno.EACCES,
+                    errno.EPERM,
+                    errno.EROFS,
+                }:
+                    if strict_side_effects:
+                        raise StoragePermissionError(cache_root) from exc
+                    sys.stderr.write(
+                        f"[bfr] warning: inflight_lock_acquire_permission_denied path={cache_root}: "
+                        f"{type(exc).__name__}\n"
+                    )
+                    lock = None
+                else:
+                    raise
+            if lock is not None:
+                cached = _read_first_cached(cache, lookup_keys)
+                if cached is not None:
+                    return _finalize(
+                        cached,
+                        normalized,
+                        route,
+                        max_chars,
+                        cached_hit=True,
+                        session_id=session_id,
+                        invoking_agent=invoking_agent,
+                    )
 
         credential: str | None = None
         primary_client: object | None = None
