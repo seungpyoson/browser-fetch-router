@@ -28,9 +28,50 @@ def cache_dir() -> Path:
     return home() / ".cache" / "browser-fetch-router"
 
 
+class StoragePermissionError(PermissionError):
+    """Raised when local config/state/cache directories cannot be accessed due to sandbox or OS permissions."""
+
+    def __init__(self, path: Path, message: str | None = None) -> None:
+        self.path = Path(path)
+        detail = message or (
+            f"Cannot access or write router storage at {self.path} due to "
+            "OS or sandbox permission restrictions."
+        )
+        super().__init__(errno.EACCES, detail, str(self.path))
+
+
+def _is_existing_non_dir(path: Path) -> bool:
+    """Return True only when lstat proves path exists and is not a directory."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return not stat.S_ISDIR(st.st_mode)
+
+
 def ensure_private_dir(path: Path) -> Path:
-    path.mkdir(parents=True, exist_ok=True)
-    path.chmod(0o700)
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except PermissionError as exc:
+        raise StoragePermissionError(path) from exc
+    except FileExistsError as exc:
+        if _is_existing_non_dir(path):
+            raise
+        # macOS Seatbelt can return EEXIST on mkdir() and EPERM on stat(),
+        # causing Path.mkdir(exist_ok=True) to re-raise FileExistsError.
+        raise StoragePermissionError(path) from exc
+    except OSError as exc:
+        if exc.errno in {errno.EACCES, errno.EPERM, errno.EROFS}:
+            raise StoragePermissionError(path) from exc
+        raise
+    try:
+        path.chmod(0o700)
+    except PermissionError as exc:
+        raise StoragePermissionError(path) from exc
+    except OSError as exc:
+        if exc.errno in {errno.EACCES, errno.EPERM, errno.EROFS}:
+            raise StoragePermissionError(path) from exc
+        raise
     return path
 
 

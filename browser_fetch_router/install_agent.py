@@ -60,11 +60,19 @@ class AgentInstallContract:
     default_skip_reason: dict[str, str] | None = None
     explicit_warning: dict[str, str] | None = None
     create_root_on_explicit: bool = False
+    alt_root_parts: tuple[tuple[str, ...], ...] = ()
 
     def root(self) -> Path:
         if self.env_var and (override := os.environ.get(self.env_var)):
             return Path(override).expanduser()
-        return home().joinpath(*self.root_parts)
+        primary = home().joinpath(*self.root_parts)
+        if primary.exists():
+            return primary
+        for alt in self.alt_root_parts:
+            candidate = home().joinpath(*alt)
+            if candidate.exists():
+                return candidate
+        return primary
 
     def destination(self) -> Path:
         return self.root() / "skills" / "browser-fetch-router" / "SKILL.md"
@@ -82,6 +90,7 @@ _AGENT_CONTRACTS = (
         default_skip_reason=KIMI_DEFAULT_SKIP_REASON,
         explicit_warning=KIMI_INHERITANCE_WARNING,
         create_root_on_explicit=True,
+        alt_root_parts=((".kimi-code",),),
     ),
     AgentInstallContract(
         "opencode",

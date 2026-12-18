@@ -57,6 +57,7 @@ def _emit(
     # import to either doesn't introduce a circular dependency.
     from browser_fetch_router.approvals import InvalidScope
     from browser_fetch_router.lifecycle import InvalidSessionId
+    from browser_fetch_router.paths import StoragePermissionError
 
     interrupted = False
     output_url = sanitize_audit_input(url) if isinstance(url, str) else url
@@ -129,6 +130,21 @@ def _emit(
             },
         )
         interrupted = True
+    except StoragePermissionError as exc:
+        payload = envelope(
+            command=command,
+            status="tool_setup_failed",
+            url=output_url,
+            error={
+                "code": "sandbox_or_permission_denied",
+                "message": str(exc),
+                "blocked_path": str(exc.path),
+                "remediation": (
+                    "Re-run outside the restricted sandbox (e.g., request escalated "
+                    "permissions) or grant write access to router storage directories."
+                ),
+            },
+        )
     except Exception as exc:
         payload = envelope(
             command=command,

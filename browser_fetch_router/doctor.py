@@ -11,7 +11,15 @@ from pathlib import Path
 from typing import Any
 
 from browser_fetch_router.env_allowlist import provider_credential_state
-from browser_fetch_router.paths import cache_dir, config_dir, ensure_all_dirs, state_dir
+from browser_fetch_router.install_agent import AGENTS, INSTALL_CONTRACTS
+from browser_fetch_router.paths import (
+    StoragePermissionError,
+    cache_dir,
+    config_dir,
+    ensure_all_dirs,
+    home,
+    state_dir,
+)
 from browser_fetch_router.schema import envelope, schema_payload
 
 SAFE_GLOBAL_ENV_KEYS = {
@@ -50,10 +58,42 @@ def _provider_evidence() -> dict[str, dict[str, object]]:
     }
 
 
+def _agent_adapter_evidence() -> dict[str, dict[str, object]]:
+    shared_read_web = home() / ".agents" / "skills" / "read-web" / "SKILL.md"
+    shared_present = False
+    try:
+        shared_present = shared_read_web.is_file()
+    except OSError:
+        shared_present = False
+    adapters: dict[str, dict[str, object]] = {}
+    for agent in AGENTS:
+        contract = INSTALL_CONTRACTS[agent]
+        root = contract.root()
+        dest = contract.destination()
+        root_exists = False
+        adapter_exists = False
+        try:
+            root_exists = root.exists()
+            adapter_exists = dest.is_file()
+        except OSError:
+            pass
+        adapters[agent] = {
+            "root": str(root),
+            "root_exists": root_exists,
+            "adapter_path": str(dest),
+            "adapter_installed": adapter_exists,
+            "shared_read_web_available": shared_present,
+        }
+    return adapters
+
+
 def _too_permissive(path: Path) -> bool:
-    if not path.exists():
-        return False
-    mode = stat.S_IMODE(path.stat().st_mode)
+    try:
+        if not path.exists():
+            return False
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except PermissionError as exc:
+        raise StoragePermissionError(path) from exc
     return bool(mode & 0o077)
 
 
@@ -72,14 +112,30 @@ def run_doctor(
     global_install: bool = False,
     global_shim: str | None = None,
 ) -> dict[str, object]:
-    paths = ensure_all_dirs()
-    checked = [
-        state_dir(),
-        config_dir(),
-        state_dir() / "audit.jsonl",
-        config_dir() / "approvals.json",
-    ]
-    bad = [str(path) for path in checked if _too_permissive(path)]
+    try:
+        paths = ensure_all_dirs()
+        checked = [
+            state_dir(),
+            config_dir(),
+            state_dir() / "audit.jsonl",
+            config_dir() / "approvals.json",
+        ]
+        bad = [str(path) for path in checked if _too_permissive(path)]
+    except StoragePermissionError as exc:
+        return envelope(
+            command="doctor",
+            status="tool_setup_failed",
+            error={
+                "code": "sandbox_or_permission_denied",
+                "message": str(exc),
+                "blocked_path": str(exc.path),
+                "remediation": (
+                    "Re-run outside the restricted sandbox (e.g., request escalated "
+                    "permissions) or grant write access to the router config/state/cache directories."
+                ),
+            },
+            evidence={"installation": _candidate_identity()},
+        )
     if bad:
         return envelope(
             command="doctor",
@@ -96,6 +152,7 @@ def run_doctor(
         "paths": paths,
         "providers": _provider_evidence(),
         "installation": _candidate_identity(),
+        "agent_adapters": _agent_adapter_evidence(),
     }
     if global_install:
         global_result = verify_global_install(global_shim=global_shim)
