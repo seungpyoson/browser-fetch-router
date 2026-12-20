@@ -40,6 +40,7 @@ def _emit(
     Outcome buckets:
 
     - SafetyError → `unsafe_url_blocked` envelope, exit 4.
+    - StoragePermissionError → `tool_setup_failed` envelope, exit 3.
     - KeyboardInterrupt / SystemExit → `interrupted` envelope, exit 130.
       Audit fires BEFORE the process exits so the forensic record of "user
       cancelled mid-action" is durable; an attacker SIGINT-ing immediately
@@ -57,7 +58,10 @@ def _emit(
     # import to either doesn't introduce a circular dependency.
     from browser_fetch_router.approvals import InvalidScope
     from browser_fetch_router.lifecycle import InvalidSessionId
-    from browser_fetch_router.paths import StoragePermissionError
+    from browser_fetch_router.paths import (
+        StoragePermissionError,
+        storage_permission_error_payload,
+    )
 
     interrupted = False
     output_url = sanitize_audit_input(url) if isinstance(url, str) else url
@@ -135,15 +139,7 @@ def _emit(
             command=command,
             status="tool_setup_failed",
             url=output_url,
-            error={
-                "code": "sandbox_or_permission_denied",
-                "message": str(exc),
-                "blocked_path": str(exc.path),
-                "remediation": (
-                    "Re-run outside the restricted sandbox (e.g., request escalated "
-                    "permissions) or grant write access to router storage directories."
-                ),
-            },
+            error=storage_permission_error_payload(exc),
         )
     except Exception as exc:
         payload = envelope(

@@ -17,8 +17,9 @@ from browser_fetch_router.paths import (
     cache_dir,
     config_dir,
     ensure_all_dirs,
-    home,
+    is_storage_permission_oserror,
     state_dir,
+    storage_permission_error_payload,
 )
 from browser_fetch_router.schema import envelope, schema_payload
 
@@ -59,42 +60,91 @@ def _provider_evidence() -> dict[str, dict[str, object]]:
 
 
 def _agent_adapter_evidence() -> dict[str, dict[str, object]]:
-    shared_read_web = home() / ".agents" / "skills" / "read-web" / "SKILL.md"
-    shared_present = False
-    try:
-        shared_present = shared_read_web.is_file()
-    except OSError:
-        shared_present = False
     adapters: dict[str, dict[str, object]] = {}
     for agent in AGENTS:
         contract = INSTALL_CONTRACTS[agent]
         root = contract.root()
-        dest = contract.destination()
+        dest = root / "skills" / "browser-fetch-router" / "SKILL.md"
         root_exists = False
         adapter_exists = False
+        permission_denied = False
         try:
-            root_exists = root.exists()
-            adapter_exists = dest.is_file()
-        except OSError:
-            pass
-        adapters[agent] = {
+            root_exists = stat.S_ISDIR(root.stat().st_mode)
+        except FileNotFoundError:
+            root_exists = False
+        except OSError as exc:
+            if is_storage_permission_oserror(exc, root):
+                permission_denied = True
+        try:
+            adapter_exists = stat.S_ISREG(dest.stat().st_mode)
+        except FileNotFoundError:
+            adapter_exists = False
+        except OSError as exc:
+            if is_storage_permission_oserror(exc, dest):
+                permission_denied = True
+        entry: dict[str, object] = {
             "root": str(root),
             "root_exists": root_exists,
             "adapter_path": str(dest),
             "adapter_installed": adapter_exists,
-            "shared_read_web_available": shared_present,
         }
+        if permission_denied:
+            entry["permission_denied"] = True
+        adapters[agent] = entry
     return adapters
 
 
 def _too_permissive(path: Path) -> bool:
     try:
-        if not path.exists():
-            return False
         mode = stat.S_IMODE(path.stat().st_mode)
-    except PermissionError as exc:
-        raise StoragePermissionError(path) from exc
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        if is_storage_permission_oserror(exc, path):
+            target = Path(exc.filename) if exc.filename else path
+            raise StoragePermissionError(target, err_no=exc.errno) from exc
+        raise
     return bool(mode & 0o077)
+
+
+def _scan_cache_permissions(root: Path) -> list[str]:
+    cache_warn: list[str] = []
+    try:
+        root_stat = root.stat()
+    except FileNotFoundError:
+        return cache_warn
+    except OSError as exc:
+        if is_storage_permission_oserror(exc, root):
+            target = Path(exc.filename) if exc.filename else root
+            raise StoragePermissionError(target, err_no=exc.errno) from exc
+        raise
+    if not stat.S_ISDIR(root_stat.st_mode):
+        return cache_warn
+    try:
+        for dirpath, _dirnames, filenames in os.walk(root, onerror=_raise_walk_error):
+            for name in filenames:
+                entry = Path(dirpath) / name
+                try:
+                    st = entry.stat()
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    if is_storage_permission_oserror(exc, entry):
+                        target = Path(exc.filename) if exc.filename else entry
+                        raise StoragePermissionError(target, err_no=exc.errno) from exc
+                    raise
+                if stat.S_ISREG(st.st_mode) and (stat.S_IMODE(st.st_mode) & 0o033):
+                    cache_warn.append(str(entry))
+    except OSError as exc:
+        if is_storage_permission_oserror(exc, root):
+            target = Path(exc.filename) if exc.filename else root
+            raise StoragePermissionError(target, err_no=exc.errno) from exc
+        raise
+    return cache_warn
+
+
+def _raise_walk_error(exc: OSError) -> None:
+    raise exc
 
 
 def _candidate_identity() -> dict[str, str]:
@@ -121,19 +171,18 @@ def run_doctor(
             config_dir() / "approvals.json",
         ]
         bad = [str(path) for path in checked if _too_permissive(path)]
+        cache_warn = _scan_cache_permissions(cache_dir())
     except StoragePermissionError as exc:
         return envelope(
             command="doctor",
             status="tool_setup_failed",
-            error={
-                "code": "sandbox_or_permission_denied",
-                "message": str(exc),
-                "blocked_path": str(exc.path),
-                "remediation": (
+            error=storage_permission_error_payload(
+                exc,
+                remediation=(
                     "Re-run outside the restricted sandbox (e.g., request escalated "
                     "permissions) or grant write access to the router config/state/cache directories."
                 ),
-            },
+            ),
             evidence={"installation": _candidate_identity()},
         )
     if bad:
@@ -143,11 +192,6 @@ def run_doctor(
             error={"code": "insecure_permissions", "paths": bad},
             evidence={"paths": paths},
         )
-    cache_warn: list[str] = []
-    if cache_dir().exists():
-        for entry in cache_dir().rglob("*"):
-            if entry.is_file() and (stat.S_IMODE(entry.stat().st_mode) & 0o033):
-                cache_warn.append(str(entry))
     evidence: dict[str, Any] = {
         "paths": paths,
         "providers": _provider_evidence(),

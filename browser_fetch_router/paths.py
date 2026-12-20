@@ -28,49 +28,114 @@ def cache_dir() -> Path:
     return home() / ".cache" / "browser-fetch-router"
 
 
+STORAGE_PERMISSION_ERRNOS = frozenset({errno.EACCES, errno.EPERM, errno.EROFS})
+
+
 class StoragePermissionError(PermissionError):
     """Raised when local config/state/cache directories cannot be accessed due to sandbox or OS permissions."""
 
-    def __init__(self, path: Path, message: str | None = None) -> None:
+    def __init__(
+        self,
+        path: Path,
+        message: str | None = None,
+        *,
+        err_no: int | None = None,
+    ) -> None:
         self.path = Path(path)
+        code = err_no if err_no is not None else errno.EACCES
         detail = message or (
             f"Cannot access or write router storage at {self.path} due to "
             "OS or sandbox permission restrictions."
         )
-        super().__init__(errno.EACCES, detail, str(self.path))
+        super().__init__(code, detail)
 
 
-def _is_existing_non_dir(path: Path) -> bool:
-    """Return True only when lstat proves path exists and is not a directory."""
+def storage_permission_error_payload(
+    exc: StoragePermissionError,
+    *,
+    remediation: str | None = None,
+) -> dict[str, str]:
+    return {
+        "code": "sandbox_or_permission_denied",
+        "message": str(exc),
+        "blocked_path": str(exc.path),
+        "remediation": remediation
+        or (
+            "Re-run outside the restricted sandbox (e.g., request escalated "
+            "permissions) or grant write access to router storage directories."
+        ),
+    }
+
+
+def _is_existing_non_dir(path: Path, exc: OSError | None = None) -> bool:
+    """Return True when the colliding path (or an ancestor) is confirmed to be a non-directory."""
+    target = Path(exc.filename) if (exc is not None and exc.filename) else path
     try:
-        st = os.lstat(path)
-    except OSError:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        for parent in target.parents:
+            try:
+                pst = os.lstat(parent)
+            except OSError:
+                continue
+            if stat.S_ISLNK(pst.st_mode):
+                try:
+                    return not stat.S_ISDIR(os.stat(parent).st_mode)
+                except FileNotFoundError:
+                    return True
+                except OSError:
+                    return False
+            return not stat.S_ISDIR(pst.st_mode)
         return False
+    except OSError as stat_exc:
+        if stat_exc.errno == errno.ENOTDIR:
+            return True
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            return not stat.S_ISDIR(os.stat(target).st_mode)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
     return not stat.S_ISDIR(st.st_mode)
+
+
+def is_storage_permission_oserror(exc: BaseException, path: Path) -> bool:
+    """Return True when `exc` indicates OS/sandbox permission or read-only storage failure."""
+    if isinstance(exc, (StoragePermissionError, PermissionError)):
+        return True
+    if isinstance(exc, FileExistsError):
+        # macOS Seatbelt can return EEXIST on mkdir() and EPERM on stat(),
+        # causing Path.mkdir(exist_ok=True) to re-raise FileExistsError.
+        # Real non-directory collisions (regular files, dangling symlinks) are
+        # NOT permission errors and must remain FileExistsError.
+        return not _is_existing_non_dir(path, exc)
+    if isinstance(exc, OSError):
+        return exc.errno in STORAGE_PERMISSION_ERRNOS
+    return False
+
+
+def _to_storage_permission_error(exc: OSError, path: Path) -> StoragePermissionError:
+    if isinstance(exc, StoragePermissionError):
+        return exc
+    target = Path(exc.filename) if exc.filename else path
+    err_no = exc.errno if exc.errno in STORAGE_PERMISSION_ERRNOS else errno.EACCES
+    return StoragePermissionError(target, err_no=err_no)
 
 
 def ensure_private_dir(path: Path) -> Path:
     try:
         path.mkdir(parents=True, exist_ok=True)
-    except PermissionError as exc:
-        raise StoragePermissionError(path) from exc
-    except FileExistsError as exc:
-        if _is_existing_non_dir(path):
-            raise
-        # macOS Seatbelt can return EEXIST on mkdir() and EPERM on stat(),
-        # causing Path.mkdir(exist_ok=True) to re-raise FileExistsError.
-        raise StoragePermissionError(path) from exc
     except OSError as exc:
-        if exc.errno in {errno.EACCES, errno.EPERM, errno.EROFS}:
-            raise StoragePermissionError(path) from exc
+        if is_storage_permission_oserror(exc, path):
+            raise _to_storage_permission_error(exc, path) from exc
         raise
     try:
         path.chmod(0o700)
-    except PermissionError as exc:
-        raise StoragePermissionError(path) from exc
     except OSError as exc:
-        if exc.errno in {errno.EACCES, errno.EPERM, errno.EROFS}:
-            raise StoragePermissionError(path) from exc
+        if is_storage_permission_oserror(exc, path):
+            raise _to_storage_permission_error(exc, path) from exc
         raise
     return path
 
@@ -170,8 +235,13 @@ class SentinelLock:
         self._fd: int | None = None
 
     def __enter__(self) -> "SentinelLock":
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self._fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
+        except OSError as exc:
+            if is_storage_permission_oserror(exc, self.path):
+                raise _to_storage_permission_error(exc, self.path) from exc
+            raise
         try:
             if self.deadline_monotonic is not None:
                 deadline = self.deadline_monotonic
@@ -236,12 +306,21 @@ def read_json_dict(path: Path) -> dict[str, Any]:
     or an opaque `internal_error` exit. Pairs with `atomic_write_bytes`
     on the writer side: writes are crash-safe, reads are corruption-safe.
     """
-    if not path.exists():
-        return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        if is_storage_permission_oserror(exc, path):
+            raise _to_storage_permission_error(exc, path) from exc
         data = None
+    except ValueError:
+        data = None
+    else:
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            data = None
     if isinstance(data, dict):
         return data
     # Corruption (parse failure OR wrong-shape JSON) — back up the
@@ -360,20 +439,25 @@ def append_durable_line(
         if lock_timeout_seconds is None
         else time.monotonic() + max(0.0, lock_timeout_seconds)
     )
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # Invariant I. A blocking open of a FIFO for writing waits for a reader,
-    # possibly forever, before the bounded flock wait even starts, while
-    # the caller may hold a lock other processes wait on. O_NONBLOCK makes
-    # that open fail at once (ENXIO when nothing reads). The fstat check
-    # then refuses anything else that is not a regular file (a FIFO with a
-    # reader, a device). A symlink is followed, as users point logs at
-    # other files (e.g. for log shipping); what it points to gets the same
-    # two checks, so a symlink to a FIFO is refused just as quickly.
-    fd = os.open(
-        path,
-        os.O_CREAT | os.O_APPEND | os.O_WRONLY | os.O_NONBLOCK,
-        mode,
-    )
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Invariant I. A blocking open of a FIFO for writing waits for a reader,
+        # possibly forever, before the bounded flock wait even starts, while
+        # the caller may hold a lock other processes wait on. O_NONBLOCK makes
+        # that open fail at once (ENXIO when nothing reads). The fstat check
+        # then refuses anything else that is not a regular file (a FIFO with a
+        # reader, a device). A symlink is followed, as users point logs at
+        # other files (e.g. for log shipping); what it points to gets the same
+        # two checks, so a symlink to a FIFO is refused just as quickly.
+        fd = os.open(
+            path,
+            os.O_CREAT | os.O_APPEND | os.O_WRONLY | os.O_NONBLOCK,
+            mode,
+        )
+    except OSError as exc:
+        if is_storage_permission_oserror(exc, path):
+            raise _to_storage_permission_error(exc, path) from exc
+        raise
     locked = False
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -418,10 +502,15 @@ def atomic_write_bytes(path: Path, data: bytes, *, mode: int = 0o600) -> None:
     `.<name>.<random>.tmp` sibling in the target directory that grows
     unbounded across crashes.
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_fd, tmp_name = tempfile.mkstemp(
-        dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
-    )
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_fd, tmp_name = tempfile.mkstemp(
+            dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
+        )
+    except OSError as exc:
+        if is_storage_permission_oserror(exc, path):
+            raise _to_storage_permission_error(exc, path) from exc
+        raise
     tmp_path = Path(tmp_name)
     success = False
     fd_owned_by_file = False
@@ -442,7 +531,12 @@ def atomic_write_bytes(path: Path, data: bytes, *, mode: int = 0o600) -> None:
             os.chmod(tmp_path, mode)
         except OSError:
             pass
-        os.replace(tmp_path, path)
+        try:
+            os.replace(tmp_path, path)
+        except OSError as exc:
+            if is_storage_permission_oserror(exc, path):
+                raise _to_storage_permission_error(exc, path) from exc
+            raise
         success = True
     finally:
         if not fd_owned_by_file:

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import copy
-import errno
 import sqlite3
 import sys
 from pathlib import Path
@@ -22,7 +21,11 @@ from browser_fetch_router.env_allowlist import (
     provider_credential_state,
 )
 from browser_fetch_router.http_client import SideEffectPolicy
-from browser_fetch_router.paths import StoragePermissionError, cache_dir, state_dir
+from browser_fetch_router.paths import (
+    cache_dir,
+    is_storage_permission_oserror,
+    state_dir,
+)
 from browser_fetch_router.providers import fxtwitter as _fxtwitter
 from browser_fetch_router.providers import jina as _jina
 from browser_fetch_router.providers import parallel as _parallel
@@ -109,14 +112,8 @@ def read_web(
     if not no_cache:
         try:
             cache = CacheStore(cache_root)
-        except (PermissionError, FileExistsError, OSError) as exc:
-            if isinstance(exc, (PermissionError, FileExistsError)) or exc.errno in {
-                errno.EACCES,
-                errno.EPERM,
-                errno.EROFS,
-            }:
-                if strict_side_effects:
-                    raise StoragePermissionError(cache_root) from exc
+        except OSError as exc:
+            if is_storage_permission_oserror(exc, cache_root):
                 sys.stderr.write(
                     f"[bfr] warning: cache_disabled_permission_denied path={cache_root}: "
                     f"{type(exc).__name__}\n"
@@ -139,7 +136,18 @@ def read_web(
         lookup_keys = (mode_key,)
 
     if cache is not None:
-        cached = _read_first_cached(cache, lookup_keys)
+        try:
+            cached = _read_first_cached(cache, lookup_keys)
+        except OSError as exc:
+            if is_storage_permission_oserror(exc, cache_root):
+                sys.stderr.write(
+                    f"[bfr] warning: cache_disabled_permission_denied path={cache_root}: "
+                    f"{type(exc).__name__}\n"
+                )
+                cache = None
+                cached = None
+            else:
+                raise
         if cached is not None:
             return _finalize(
                 cached,
@@ -155,42 +163,43 @@ def read_web(
     if cache is not None:
         try:
             lock = InflightLock(cache_root, mode_key)
-        except (PermissionError, FileExistsError, OSError) as exc:
-            if isinstance(exc, (PermissionError, FileExistsError)) or exc.errno in {
-                errno.EACCES,
-                errno.EPERM,
-                errno.EROFS,
-            }:
-                if strict_side_effects:
-                    raise StoragePermissionError(cache_root) from exc
+        except OSError as exc:
+            if is_storage_permission_oserror(exc, cache_root):
                 sys.stderr.write(
-                    f"[bfr] warning: inflight_lock_disabled_permission_denied path={cache_root}: "
+                    f"[bfr] warning: cache_disabled_permission_denied path={cache_root}: "
                     f"{type(exc).__name__}\n"
                 )
                 lock = None
+                cache = None
             else:
                 raise
     try:
         if lock is not None:
             try:
                 lock.acquire(timeout_seconds=5.0)
-            except (PermissionError, OSError) as exc:
-                if isinstance(exc, PermissionError) or exc.errno in {
-                    errno.EACCES,
-                    errno.EPERM,
-                    errno.EROFS,
-                }:
-                    if strict_side_effects:
-                        raise StoragePermissionError(cache_root) from exc
+            except OSError as exc:
+                if is_storage_permission_oserror(exc, cache_root):
                     sys.stderr.write(
-                        f"[bfr] warning: inflight_lock_acquire_permission_denied path={cache_root}: "
+                        f"[bfr] warning: cache_disabled_permission_denied path={cache_root}: "
                         f"{type(exc).__name__}\n"
                     )
                     lock = None
+                    cache = None
                 else:
                     raise
-            if lock is not None:
-                cached = _read_first_cached(cache, lookup_keys)
+            if lock is not None and cache is not None:
+                try:
+                    cached = _read_first_cached(cache, lookup_keys)
+                except OSError as exc:
+                    if is_storage_permission_oserror(exc, cache_root):
+                        sys.stderr.write(
+                            f"[bfr] warning: cache_disabled_permission_denied path={cache_root}: "
+                            f"{type(exc).__name__}\n"
+                        )
+                        cache = None
+                        cached = None
+                    else:
+                        raise
                 if cached is not None:
                     return _finalize(
                         cached,
@@ -488,10 +497,28 @@ def _maybe_paid_fallback(
     if cache is None or shared_key is None:
         return dispatch_parallel(), False, False
 
-    shared_lock = InflightLock(cache_root, shared_key)
     try:
-        lock_acquired = shared_lock.acquire(timeout_seconds=5.0)
-        cached = cache.read(shared_key)
+        shared_lock = InflightLock(cache_root, shared_key)
+    except OSError as exc:
+        if is_storage_permission_oserror(exc, cache_root):
+            sys.stderr.write(
+                f"[bfr] warning: cache_disabled_permission_denied path={cache_root}: "
+                f"{type(exc).__name__}\n"
+            )
+            return dispatch_parallel(), False, False
+        raise
+    try:
+        try:
+            lock_acquired = shared_lock.acquire(timeout_seconds=5.0)
+            cached = cache.read(shared_key)
+        except OSError as exc:
+            if is_storage_permission_oserror(exc, cache_root):
+                sys.stderr.write(
+                    f"[bfr] warning: cache_disabled_permission_denied path={cache_root}: "
+                    f"{type(exc).__name__}\n"
+                )
+                return dispatch_parallel(), False, False
+            raise
         if cached is not None:
             return cached, True, True
         if not lock_acquired:

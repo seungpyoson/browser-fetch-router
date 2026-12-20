@@ -10,9 +10,12 @@ from pathlib import Path
 from typing import Any
 
 from browser_fetch_router.paths import (
+    StoragePermissionError,
     UnsafeDestination,
     atomic_write_bytes,
     home,
+    is_storage_permission_oserror,
+    storage_permission_error_payload,
     validate_skill_md_dest,
 )
 from browser_fetch_router.schema import envelope
@@ -51,6 +54,13 @@ KIMI_DEFAULT_SKIP_REASON = {
 }
 
 
+def _is_dir_safe(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
 @dataclass(frozen=True)
 class AgentInstallContract:
     name: str
@@ -66,11 +76,11 @@ class AgentInstallContract:
         if self.env_var and (override := os.environ.get(self.env_var)):
             return Path(override).expanduser()
         primary = home().joinpath(*self.root_parts)
-        if primary.exists():
+        if _is_dir_safe(primary):
             return primary
         for alt in self.alt_root_parts:
             candidate = home().joinpath(*alt)
-            if candidate.exists():
+            if _is_dir_safe(candidate):
                 return candidate
         return primary
 
@@ -319,6 +329,21 @@ def install_agent(
         # static guard locks the invariant in).
         atomic_write_bytes(dest, adapter_text(agent).encode("utf-8"), mode=0o644)
     except OSError as exc:
+        if is_storage_permission_oserror(exc, dest):
+            err = (
+                exc
+                if isinstance(exc, StoragePermissionError)
+                else StoragePermissionError(
+                    Path(exc.filename) if exc.filename else dest,
+                    err_no=exc.errno,
+                )
+            )
+            return envelope(
+                command="install-agent",
+                status="tool_setup_failed",
+                error=storage_permission_error_payload(err),
+                artifacts=[{"path": str(dest)}],
+            )
         return envelope(
             command="install-agent",
             status="tool_setup_failed",
