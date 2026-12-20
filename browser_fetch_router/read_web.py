@@ -183,6 +183,7 @@ def read_web(
                         f"[bfr] warning: cache_disabled_permission_denied path={cache_root}: "
                         f"{type(exc).__name__}\n"
                     )
+                    lock.release()
                     lock = None
                     cache = None
                 else:

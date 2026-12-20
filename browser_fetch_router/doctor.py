@@ -20,6 +20,7 @@ from browser_fetch_router.paths import (
     is_storage_permission_oserror,
     state_dir,
     storage_permission_error_payload,
+    to_storage_permission_error,
 )
 from browser_fetch_router.schema import envelope, schema_payload
 
@@ -101,8 +102,7 @@ def _too_permissive(path: Path) -> bool:
         return False
     except OSError as exc:
         if is_storage_permission_oserror(exc, path):
-            target = Path(exc.filename) if exc.filename else path
-            raise StoragePermissionError(target, err_no=exc.errno) from exc
+            raise to_storage_permission_error(exc, path) from exc
         raise
     return bool(mode & 0o077)
 
@@ -115,8 +115,7 @@ def _scan_cache_permissions(root: Path) -> list[str]:
         return cache_warn
     except OSError as exc:
         if is_storage_permission_oserror(exc, root):
-            target = Path(exc.filename) if exc.filename else root
-            raise StoragePermissionError(target, err_no=exc.errno) from exc
+            raise to_storage_permission_error(exc, root) from exc
         raise
     if not stat.S_ISDIR(root_stat.st_mode):
         return cache_warn
@@ -130,15 +129,15 @@ def _scan_cache_permissions(root: Path) -> list[str]:
                     continue
                 except OSError as exc:
                     if is_storage_permission_oserror(exc, entry):
-                        target = Path(exc.filename) if exc.filename else entry
-                        raise StoragePermissionError(target, err_no=exc.errno) from exc
+                        raise to_storage_permission_error(exc, entry) from exc
                     raise
                 if stat.S_ISREG(st.st_mode) and (stat.S_IMODE(st.st_mode) & 0o033):
                     cache_warn.append(str(entry))
+    except StoragePermissionError:
+        raise
     except OSError as exc:
         if is_storage_permission_oserror(exc, root):
-            target = Path(exc.filename) if exc.filename else root
-            raise StoragePermissionError(target, err_no=exc.errno) from exc
+            raise to_storage_permission_error(exc, root) from exc
         raise
     return cache_warn
 

@@ -10,12 +10,12 @@ from pathlib import Path
 from typing import Any
 
 from browser_fetch_router.paths import (
-    StoragePermissionError,
     UnsafeDestination,
     atomic_write_bytes,
     home,
     is_storage_permission_oserror,
     storage_permission_error_payload,
+    to_storage_permission_error,
     validate_skill_md_dest,
 )
 from browser_fetch_router.schema import envelope
@@ -135,7 +135,7 @@ def destination_for(agent: str, *, adapter_path: str | None = None) -> Path:
         # pre-existing is-directory check stays so the directory case
         # surfaces a more actionable error than the basename mismatch.
         path = Path(adapter_path).expanduser()
-        if path.exists() and path.is_dir():
+        if _is_dir_safe(path):
             raise ValueError(
                 f"--adapter-path must be a file path, not a directory: {path}"
             )
@@ -302,16 +302,24 @@ def install_agent(
     try:
         if not adapter_path and contract.create_root_on_explicit:
             dest.parent.parent.mkdir(parents=True, exist_ok=True)
-        if not adapter_path and not dest.parent.parent.exists():
-            return envelope(
-                command="install-agent",
-                status="tool_setup_failed",
-                error={
-                    "code": "agent_adapter_path_unverified",
-                    "message": f"Default adapter directory {dest.parent.parent} not found. Provide --adapter-path if your agent uses a different location.",
-                },
-            )
-        if dest.exists() and not force:
+        if not adapter_path:
+            try:
+                dest.parent.parent.stat()
+            except FileNotFoundError:
+                return envelope(
+                    command="install-agent",
+                    status="tool_setup_failed",
+                    error={
+                        "code": "agent_adapter_path_unverified",
+                        "message": f"Default adapter directory {dest.parent.parent} not found. Provide --adapter-path if your agent uses a different location.",
+                    },
+                )
+        try:
+            dest.stat()
+            dest_exists = True
+        except FileNotFoundError:
+            dest_exists = False
+        if dest_exists and not force:
             return envelope(
                 command="install-agent",
                 status="tool_setup_failed",
@@ -330,18 +338,12 @@ def install_agent(
         atomic_write_bytes(dest, adapter_text(agent).encode("utf-8"), mode=0o644)
     except OSError as exc:
         if is_storage_permission_oserror(exc, dest):
-            err = (
-                exc
-                if isinstance(exc, StoragePermissionError)
-                else StoragePermissionError(
-                    Path(exc.filename) if exc.filename else dest,
-                    err_no=exc.errno,
-                )
-            )
             return envelope(
                 command="install-agent",
                 status="tool_setup_failed",
-                error=storage_permission_error_payload(err),
+                error=storage_permission_error_payload(
+                    to_storage_permission_error(exc, dest)
+                ),
                 artifacts=[{"path": str(dest)}],
             )
         return envelope(

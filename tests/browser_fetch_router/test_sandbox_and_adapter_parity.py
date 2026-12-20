@@ -16,8 +16,9 @@ from browser_fetch_router.paths import (
     append_durable_line,
     atomic_write_bytes,
     ensure_private_dir,
+    read_json_dict,
 )
-from browser_fetch_router.read_web import read_web
+from browser_fetch_router.read_web import _maybe_paid_fallback, read_web
 from browser_fetch_router.status import STATUS_EXIT_CODES
 
 SKIP_AS_ROOT = pytest.mark.skipif(
@@ -93,6 +94,9 @@ def test_ensure_private_dir_preserves_file_exists_error_for_dangling_symlink_anc
 def test_persistence_primitives_convert_permission_error_to_storage_error(tmp_path):
     ro_dir = tmp_path / "readonly"
     ro_dir.mkdir(mode=0o700)
+    unreadable = ro_dir / "secret.json"
+    unreadable.write_text("{}", encoding="utf-8")
+    os.chmod(unreadable, 0o000)
     ro_dir.chmod(0o500)
     try:
         with pytest.raises(StoragePermissionError):
@@ -102,8 +106,11 @@ def test_persistence_primitives_convert_permission_error_to_storage_error(tmp_pa
             append_durable_line(ro_dir / "audit.jsonl", b"{}\n")
         with pytest.raises(StoragePermissionError):
             atomic_write_bytes(ro_dir / "approvals.json", b"{}")
+        with pytest.raises(StoragePermissionError):
+            read_json_dict(unreadable)
     finally:
         ro_dir.chmod(0o700)
+        os.chmod(unreadable, 0o600)
 
 
 def test_doctor_returns_tool_setup_failed_not_exit_70_under_sandbox_restriction(
@@ -150,8 +157,9 @@ def test_doctor_handles_unreadable_cache_subdir_without_exit_70(
     monkeypatch.setenv("HOME", str(tmp_path))
     nested = tmp_path / ".cache" / "browser-fetch-router" / "web" / "ab"
     nested.mkdir(parents=True)
-    (nested / "entry.json").write_text("{}", encoding="utf-8")
-    nested.chmod(0o000)
+    entry = nested / "entry.json"
+    entry.write_text("{}", encoding="utf-8")
+    nested.chmod(0o400)
     try:
         rc = cli.main(["doctor", "--json"])
         payload = json.loads(capsys.readouterr().out)
@@ -161,6 +169,7 @@ def test_doctor_handles_unreadable_cache_subdir_without_exit_70(
     assert rc == STATUS_EXIT_CODES["tool_setup_failed"]
     assert payload["status"] == "tool_setup_failed"
     assert payload["error"]["code"] == "sandbox_or_permission_denied"
+    assert payload["error"]["blocked_path"] == str(entry)
 
 
 def test_read_web_degrades_cache_when_cache_dir_is_unwritable(
@@ -358,6 +367,104 @@ def test_doctor_reports_agent_adapter_parity_evidence(tmp_path, monkeypatch):
     assert adapters["kimi"]["adapter_installed"] is True
     assert "shared_read_web_available" not in adapters["kimi"]
     assert adapters["codex"]["adapter_installed"] is False
+
+
+@SKIP_AS_ROOT
+def test_maybe_paid_fallback_degrades_when_shared_lock_permission_denied(
+    tmp_path, monkeypatch, capsys
+):
+    from browser_fetch_router.cache import CacheStore
+
+    cache_root = tmp_path / "web"
+    cache = CacheStore(cache_root)
+    os.chmod(cache_root, 0o500)
+
+    def block_chmod(self, mode):
+        raise PermissionError(errno.EPERM, "Operation not permitted", str(self))
+
+    monkeypatch.setattr(Path, "chmod", block_chmod)
+    monkeypatch.setattr(
+        "browser_fetch_router.read_web._capped_parallel_fetch",
+        lambda url, ctx, **kwargs: {
+            "status": "ok",
+            "provider": "parallel",
+            "title": "Parallel Direct",
+            "content_markdown": "Recovered content",
+            "evidence": {"http_status": 200},
+        },
+    )
+
+    try:
+        result, already_shaped, fallback_cached = _maybe_paid_fallback(
+            {"status": "insufficient_content", "provider": "jina-reader"},
+            "https://example.com",
+            "jina-reader",
+            {"allow_paid": True, "session_id": "11111111-1111-4111-8111-111111111111"},
+            primary_client=None,
+            http_client=None,
+            http_client_factory=None,
+            cache=cache,
+            cache_root=cache_root,
+            shared_key="shared-key",
+        )
+        err = capsys.readouterr().err
+    finally:
+        os.chmod(cache_root, 0o700)
+
+    assert result["status"] == "ok"
+    assert result["provider"] == "parallel"
+    assert already_shaped is False
+    assert fallback_cached is False
+    assert "cache_disabled_permission_denied" in err
+
+
+@SKIP_AS_ROOT
+def test_install_agent_reports_permission_denied_for_unreadable_agent_root(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    codex_dir = tmp_path / ".codex"
+    codex_dir.mkdir(mode=0o700)
+    monkeypatch.setenv("CODEX_HOME", str(codex_dir))
+    codex_dir.chmod(0o000)
+    try:
+        result = install_agent(
+            "codex",
+            force=True,
+            verification={"success": True, "failures": []},
+        )
+    finally:
+        codex_dir.chmod(0o700)
+
+    assert result["status"] == "tool_setup_failed"
+    assert result["error"]["code"] == "sandbox_or_permission_denied"
+
+
+@SKIP_AS_ROOT
+def test_install_agent_adapter_path_inside_unreadable_dir_returns_exit_3_not_70(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    locked = tmp_path / "locked"
+    locked.mkdir(mode=0o700)
+    locked.chmod(0o000)
+    try:
+        rc = cli.main(
+            [
+                "install-agent",
+                "codex",
+                "--adapter-path",
+                str(locked / "SKILL.md"),
+                "--json",
+            ]
+        )
+        payload = json.loads(capsys.readouterr().out)
+    finally:
+        locked.chmod(0o700)
+
+    assert rc == STATUS_EXIT_CODES["tool_setup_failed"]
+    assert payload["status"] == "tool_setup_failed"
+    assert payload["error"]["code"] == "sandbox_or_permission_denied"
 
 
 @SKIP_AS_ROOT

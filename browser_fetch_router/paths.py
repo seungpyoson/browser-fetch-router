@@ -81,23 +81,17 @@ def _is_existing_non_dir(path: Path, exc: OSError | None = None) -> bool:
             if stat.S_ISLNK(pst.st_mode):
                 try:
                     return not stat.S_ISDIR(os.stat(parent).st_mode)
-                except FileNotFoundError:
-                    return True
-                except OSError:
-                    return False
+                except OSError as stat_exc:
+                    return stat_exc.errno not in STORAGE_PERMISSION_ERRNOS
             return not stat.S_ISDIR(pst.st_mode)
         return False
     except OSError as stat_exc:
-        if stat_exc.errno == errno.ENOTDIR:
-            return True
-        return False
+        return stat_exc.errno not in STORAGE_PERMISSION_ERRNOS
     if stat.S_ISLNK(st.st_mode):
         try:
             return not stat.S_ISDIR(os.stat(target).st_mode)
-        except FileNotFoundError:
-            return True
-        except OSError:
-            return False
+        except OSError as stat_exc:
+            return stat_exc.errno not in STORAGE_PERMISSION_ERRNOS
     return not stat.S_ISDIR(st.st_mode)
 
 
@@ -116,7 +110,7 @@ def is_storage_permission_oserror(exc: BaseException, path: Path) -> bool:
     return False
 
 
-def _to_storage_permission_error(exc: OSError, path: Path) -> StoragePermissionError:
+def to_storage_permission_error(exc: OSError, path: Path) -> StoragePermissionError:
     if isinstance(exc, StoragePermissionError):
         return exc
     target = Path(exc.filename) if exc.filename else path
@@ -129,13 +123,13 @@ def ensure_private_dir(path: Path) -> Path:
         path.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         if is_storage_permission_oserror(exc, path):
-            raise _to_storage_permission_error(exc, path) from exc
+            raise to_storage_permission_error(exc, path) from exc
         raise
     try:
         path.chmod(0o700)
     except OSError as exc:
         if is_storage_permission_oserror(exc, path):
-            raise _to_storage_permission_error(exc, path) from exc
+            raise to_storage_permission_error(exc, path) from exc
         raise
     return path
 
@@ -240,7 +234,7 @@ class SentinelLock:
             self._fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
         except OSError as exc:
             if is_storage_permission_oserror(exc, self.path):
-                raise _to_storage_permission_error(exc, self.path) from exc
+                raise to_storage_permission_error(exc, self.path) from exc
             raise
         try:
             if self.deadline_monotonic is not None:
@@ -312,7 +306,7 @@ def read_json_dict(path: Path) -> dict[str, Any]:
         return {}
     except OSError as exc:
         if is_storage_permission_oserror(exc, path):
-            raise _to_storage_permission_error(exc, path) from exc
+            raise to_storage_permission_error(exc, path) from exc
         data = None
     except ValueError:
         data = None
@@ -456,7 +450,7 @@ def append_durable_line(
         )
     except OSError as exc:
         if is_storage_permission_oserror(exc, path):
-            raise _to_storage_permission_error(exc, path) from exc
+            raise to_storage_permission_error(exc, path) from exc
         raise
     locked = False
     try:
@@ -509,7 +503,7 @@ def atomic_write_bytes(path: Path, data: bytes, *, mode: int = 0o600) -> None:
         )
     except OSError as exc:
         if is_storage_permission_oserror(exc, path):
-            raise _to_storage_permission_error(exc, path) from exc
+            raise to_storage_permission_error(exc, path) from exc
         raise
     tmp_path = Path(tmp_name)
     success = False
@@ -535,7 +529,7 @@ def atomic_write_bytes(path: Path, data: bytes, *, mode: int = 0o600) -> None:
             os.replace(tmp_path, path)
         except OSError as exc:
             if is_storage_permission_oserror(exc, path):
-                raise _to_storage_permission_error(exc, path) from exc
+                raise to_storage_permission_error(exc, path) from exc
             raise
         success = True
     finally:
