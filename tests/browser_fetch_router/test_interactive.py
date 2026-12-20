@@ -2,6 +2,8 @@ from __future__ import annotations
 
 
 import builtins
+import json
+import os
 import sys
 import types
 
@@ -1356,6 +1358,7 @@ def test_overrun_disables_session_before_release_when_mirror_fails(tmp_path, mon
     assert result.get("content_markdown") is None
     ledger = _ledger()
     assert ledger.is_paid_disabled("bfr-overrun-mirror")
+    assert ledger.session_total("bfr-overrun-mirror") == pytest.approx(0.0)
 
     # With the mirror repaired, the disabled session refuses before dispatch.
     _repair_cost_mirror()
@@ -1607,3 +1610,178 @@ def test_release_and_disable_failure_reports_cost_controls_unavailable(
         "ledger_failure_reason": "ledger_unavailable",
     }
     assert _ledger().session_total(session_id) == pytest.approx(0.25)
+
+
+def test_post_dispatch_mirror_lock_timeout_fails_closed(tmp_path, monkeypatch):
+    import fcntl
+    from browser_fetch_router import cost as cost_module
+    from browser_fetch_router.paths import state_dir
+
+    session_id = "bfr-post-dispatch-mirror-lock"
+    monkeypatch.setattr(cost_module, "MIRROR_LOCK_TIMEOUT_SECONDS", 0.05)
+    lock_holder = None
+
+    def run_task(**_kwargs):
+        nonlocal lock_holder
+        mirror = state_dir() / "cost.jsonl"
+        lock_holder = open(mirror, "a+b")
+        fcntl.flock(lock_holder.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return {
+            "status": "ok",
+            "provider": "browser-use-cloud",
+            "content_markdown": "ok",
+            "evidence": {"provider": "browser-use-cloud", "total_cost_usd": "0.10"},
+        }
+
+    _install_hosted_provider(monkeypatch, tmp_path, session_id, run_task)
+    try:
+        result = _run_hosted("cloud")
+    finally:
+        if lock_holder is not None:
+            fcntl.flock(lock_holder.fileno(), fcntl.LOCK_UN)
+            lock_holder.close()
+
+    assert result["status"] == "cost_cap_exceeded"
+    assert result["evidence"]["reason"] == "cost_record_failed"
+    assert result["evidence"]["ledger_operation"] == "settle"
+    assert result["evidence"]["ledger_failure_reason"] == "mirror_lock_timeout"
+    assert _ledger().is_paid_disabled(session_id)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses POSIX chmod checks")
+def test_post_dispatch_storage_permission_error_fails_closed_via_cli(
+    tmp_path, monkeypatch, capsys
+):
+    from browser_fetch_router import cli
+    from browser_fetch_router.paths import state_dir
+    from browser_fetch_router.status import STATUS_EXIT_CODES
+
+    session_id = "bfr-post-dispatch-perm"
+    mirror = None
+
+    def run_task(**_kwargs):
+        nonlocal mirror
+        mirror = state_dir() / "cost.jsonl"
+        os.chmod(mirror, 0o400)
+        return {
+            "status": "ok",
+            "provider": "browser-use-cloud",
+            "content_markdown": "ok",
+            "evidence": {"provider": "browser-use-cloud", "total_cost_usd": "0.10"},
+        }
+
+    _install_hosted_provider(monkeypatch, tmp_path, session_id, run_task)
+    try:
+        rc = cli.main(
+            [
+                "interactive-browser",
+                "Open https://example.com and report the page title",
+                "--provider",
+                "cloud",
+                "--allow-hosted-browser",
+                "--json",
+            ]
+        )
+        payload = json.loads(capsys.readouterr().out)
+    finally:
+        if mirror is not None and mirror.exists():
+            os.chmod(mirror, 0o600)
+
+    assert rc == STATUS_EXIT_CODES["cost_cap_exceeded"]
+    assert payload["status"] == "cost_cap_exceeded"
+    assert payload["evidence"]["reason"] == "cost_record_failed"
+    assert payload["evidence"]["ledger_operation"] == "settle"
+    assert payload["evidence"]["ledger_failure_reason"] == "mirror_io_error"
+    assert _ledger().is_paid_disabled(session_id)
+
+
+def test_overrun_disables_session_and_keeps_reservation_when_release_fails_in_sqlite(
+    tmp_path, monkeypatch
+):
+    from browser_fetch_router.cost import CostLedger
+
+    session_id = "bfr-overrun-release-sqlite"
+
+    def run_task(**_kwargs):
+        monkeypatch.setattr(CostLedger, "release", _raise_sqlite_unavailable)
+        return {
+            "status": "ok",
+            "provider": "browser-use-cloud",
+            "content_markdown": "over budget output",
+            "evidence": {"provider": "browser-use-cloud", "total_cost_usd": "0.30"},
+        }
+
+    _install_hosted_provider(monkeypatch, tmp_path, session_id, run_task)
+
+    result = _run_hosted("cloud")
+
+    assert result["status"] == "cost_cap_exceeded"
+    assert result["evidence"]["reason"] == "provider_reported_overrun"
+    assert result["evidence"]["reservation_release_failed"] is True
+    assert result["evidence"]["ledger_failure_reason"] == "ledger_unavailable"
+    ledger = _ledger()
+    assert ledger.is_paid_disabled(session_id)
+    assert ledger.session_total(session_id) == pytest.approx(0.25)
+
+
+def test_disable_readback_failure_stays_conservative_as_cost_controls_unavailable(
+    tmp_path, monkeypatch
+):
+    from browser_fetch_router.cost import CostLedger
+
+    session_id = "bfr-disable-readback-fail"
+
+    def run_task(**_kwargs):
+        monkeypatch.setattr(CostLedger, "settle", _raise_sqlite_unavailable)
+        monkeypatch.setattr(CostLedger, "disable_session", _raise_sqlite_busy)
+        monkeypatch.setattr(CostLedger, "is_paid_disabled", _raise_sqlite_unavailable)
+        return {
+            "status": "ok",
+            "provider": "browser-use-cloud",
+            "content_markdown": "ok",
+            "evidence": {"provider": "browser-use-cloud", "total_cost_usd": "0.10"},
+        }
+
+    _install_hosted_provider(monkeypatch, tmp_path, session_id, run_task)
+
+    result = _run_hosted("cloud")
+
+    assert result["status"] == "tool_setup_failed"
+    assert result["error"]["code"] == "hosted_cost_controls_unavailable"
+    assert result["evidence"]["paid_call_dispatched"] is True
+    assert result["evidence"]["session_disabled"] is False
+    assert result["evidence"]["reason"] == "ledger_busy"
+    assert result["evidence"]["cost_cap_reason"] == "cost_record_failed"
+    assert result["evidence"]["ledger_operation"] == "settle"
+    assert result["evidence"]["ledger_failure_reason"] == "ledger_unavailable"
+
+
+def test_settle_missing_reservation_and_disable_failure_reports_cost_controls_unavailable(
+    tmp_path, monkeypatch
+):
+    from browser_fetch_router.cost import CostLedger
+
+    session_id = "bfr-settle-missing-disable-fail"
+
+    def run_task(**_kwargs):
+        monkeypatch.setattr(CostLedger, "settle", lambda self, handle, amount: False)
+        monkeypatch.setattr(CostLedger, "disable_session", _raise_sqlite_busy)
+        return {
+            "status": "ok",
+            "provider": "browser-use-cloud",
+            "content_markdown": "ok",
+            "evidence": {"provider": "browser-use-cloud", "total_cost_usd": "0.10"},
+        }
+
+    _install_hosted_provider(monkeypatch, tmp_path, session_id, run_task)
+
+    result = _run_hosted("cloud")
+
+    assert result["status"] == "tool_setup_failed"
+    assert result["error"]["code"] == "hosted_cost_controls_unavailable"
+    assert result["evidence"]["paid_call_dispatched"] is True
+    assert result["evidence"]["session_disabled"] is False
+    assert result["evidence"]["reason"] == "ledger_busy"
+    assert result["evidence"]["cost_cap_reason"] == "cost_record_failed"
+    assert result["evidence"]["ledger_operation"] == "settle"
+    assert result["evidence"]["reservation_missing"] is True

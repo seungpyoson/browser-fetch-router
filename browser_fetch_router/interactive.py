@@ -549,8 +549,9 @@ def _finalize_hosted_result(
         try:
             ledger.release(reservation)
         except _LEDGER_ERRORS as exc:
-            # The session is already disabled; a reservation left in place
-            # overstates spend rather than hiding it.
+            # The session is already disabled. If release failed before COMMIT,
+            # the reservation remains in SQLite; if it failed on the post-COMMIT
+            # cost.jsonl mirror, the SQLite row was already deleted.
             overrun_evidence["reservation_release_failed"] = True
             overrun_evidence["ledger_failure_reason"] = cost_controls_failure_reason(exc)
         return _cost_cap_exceeded(

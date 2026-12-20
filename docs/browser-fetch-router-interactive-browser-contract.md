@@ -75,14 +75,18 @@ disabled and the call returns `cost_cap_exceeded` with evidence
 `ledger_failure_reason` (one of the four values above), or
 `reservation_missing: true` when `settle` found no reservation row. For a
 provider-reported overrun the session is disabled before its reservation is
-released, so a failed release leaves the session disabled and the reservation
-in place (`reservation_release_failed: true` with `ledger_failure_reason`). If
-the session cannot be disabled either, the call returns
+released, so a failed release still leaves the session disabled and records
+`reservation_release_failed: true` with `ledger_failure_reason` (the
+reservation remains in SQLite if `release` failed before `COMMIT`, whereas a
+post-`COMMIT` `cost.jsonl` mirror failure occurs after the SQLite row was
+deleted). If the session cannot be disabled either, the call returns
 `tool_setup_failed / hosted_cost_controls_unavailable` with evidence
 `paid_call_dispatched: true`, `session_disabled: false`, `reason` (why the
 disable failed, one of the four values above), `cost_cap_reason`
-(`cost_record_failed` or `provider_reported_overrun`) and, for a failed
-record, `ledger_operation` and `ledger_failure_reason` or `reservation_missing`.
+(`cost_record_failed` or `provider_reported_overrun`), plus either
+`ledger_operation` and `ledger_failure_reason` / `reservation_missing` (for
+`cost_record_failed`) or `reported_total_cost_usd` and `provider_evidence`
+(for `provider_reported_overrun`).
 Any reservation that was not released keeps counting against the session and
 daily caps.
 
