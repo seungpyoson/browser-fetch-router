@@ -21,7 +21,11 @@ from browser_fetch_router.env_allowlist import (
     provider_credential_state,
 )
 from browser_fetch_router.http_client import SideEffectPolicy
-from browser_fetch_router.paths import cache_dir, state_dir
+from browser_fetch_router.paths import (
+    cache_dir,
+    is_storage_permission_oserror,
+    state_dir,
+)
 from browser_fetch_router.providers import fxtwitter as _fxtwitter
 from browser_fetch_router.providers import jina as _jina
 from browser_fetch_router.providers import parallel as _parallel
@@ -104,7 +108,19 @@ def read_web(
     }
 
     cache_root = cache_dir() / "web"
-    cache = None if no_cache else CacheStore(cache_root)
+    cache: CacheStore | None = None
+    if not no_cache:
+        try:
+            cache = CacheStore(cache_root)
+        except OSError as exc:
+            if is_storage_permission_oserror(exc, cache_root):
+                sys.stderr.write(
+                    f"[bfr] warning: cache_disabled_permission_denied path={cache_root}: "
+                    f"{type(exc).__name__}\n"
+                )
+                cache = None
+            else:
+                raise
     if route == "jina-reader":
         mode_namespace = (
             JINA_AUTHENTICATED_CACHE_NAMESPACE
@@ -120,7 +136,18 @@ def read_web(
         lookup_keys = (mode_key,)
 
     if cache is not None:
-        cached = _read_first_cached(cache, lookup_keys)
+        try:
+            cached = _read_first_cached(cache, lookup_keys)
+        except OSError as exc:
+            if is_storage_permission_oserror(exc, cache_root):
+                sys.stderr.write(
+                    f"[bfr] warning: cache_disabled_permission_denied path={cache_root}: "
+                    f"{type(exc).__name__}\n"
+                )
+                cache = None
+                cached = None
+            else:
+                raise
         if cached is not None:
             return _finalize(
                 cached,
@@ -132,21 +159,58 @@ def read_web(
                 invoking_agent=invoking_agent,
             )
 
-    lock = InflightLock(cache_root, mode_key) if cache is not None else None
+    lock = None
+    if cache is not None:
+        try:
+            lock = InflightLock(cache_root, mode_key)
+        except OSError as exc:
+            if is_storage_permission_oserror(exc, cache_root):
+                sys.stderr.write(
+                    f"[bfr] warning: cache_disabled_permission_denied path={cache_root}: "
+                    f"{type(exc).__name__}\n"
+                )
+                lock = None
+                cache = None
+            else:
+                raise
     try:
         if lock is not None:
-            lock.acquire(timeout_seconds=5.0)
-            cached = _read_first_cached(cache, lookup_keys)
-            if cached is not None:
-                return _finalize(
-                    cached,
-                    normalized,
-                    route,
-                    max_chars,
-                    cached_hit=True,
-                    session_id=session_id,
-                    invoking_agent=invoking_agent,
-                )
+            try:
+                lock.acquire(timeout_seconds=5.0)
+            except OSError as exc:
+                if is_storage_permission_oserror(exc, cache_root):
+                    sys.stderr.write(
+                        f"[bfr] warning: cache_disabled_permission_denied path={cache_root}: "
+                        f"{type(exc).__name__}\n"
+                    )
+                    lock.release()
+                    lock = None
+                    cache = None
+                else:
+                    raise
+            if lock is not None and cache is not None:
+                try:
+                    cached = _read_first_cached(cache, lookup_keys)
+                except OSError as exc:
+                    if is_storage_permission_oserror(exc, cache_root):
+                        sys.stderr.write(
+                            f"[bfr] warning: cache_disabled_permission_denied path={cache_root}: "
+                            f"{type(exc).__name__}\n"
+                        )
+                        cache = None
+                        cached = None
+                    else:
+                        raise
+                if cached is not None:
+                    return _finalize(
+                        cached,
+                        normalized,
+                        route,
+                        max_chars,
+                        cached_hit=True,
+                        session_id=session_id,
+                        invoking_agent=invoking_agent,
+                    )
 
         credential: str | None = None
         primary_client: object | None = None
@@ -434,10 +498,28 @@ def _maybe_paid_fallback(
     if cache is None or shared_key is None:
         return dispatch_parallel(), False, False
 
-    shared_lock = InflightLock(cache_root, shared_key)
     try:
-        lock_acquired = shared_lock.acquire(timeout_seconds=5.0)
-        cached = cache.read(shared_key)
+        shared_lock = InflightLock(cache_root, shared_key)
+    except OSError as exc:
+        if is_storage_permission_oserror(exc, cache_root):
+            sys.stderr.write(
+                f"[bfr] warning: cache_disabled_permission_denied path={cache_root}: "
+                f"{type(exc).__name__}\n"
+            )
+            return dispatch_parallel(), False, False
+        raise
+    try:
+        try:
+            lock_acquired = shared_lock.acquire(timeout_seconds=5.0)
+            cached = cache.read(shared_key)
+        except OSError as exc:
+            if is_storage_permission_oserror(exc, cache_root):
+                sys.stderr.write(
+                    f"[bfr] warning: cache_disabled_permission_denied path={cache_root}: "
+                    f"{type(exc).__name__}\n"
+                )
+                return dispatch_parallel(), False, False
+            raise
         if cached is not None:
             return cached, True, True
         if not lock_acquired:

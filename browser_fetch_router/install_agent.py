@@ -13,6 +13,9 @@ from browser_fetch_router.paths import (
     UnsafeDestination,
     atomic_write_bytes,
     home,
+    is_storage_permission_oserror,
+    storage_permission_error_payload,
+    to_storage_permission_error,
     validate_skill_md_dest,
 )
 from browser_fetch_router.schema import envelope
@@ -51,6 +54,13 @@ KIMI_DEFAULT_SKIP_REASON = {
 }
 
 
+def _is_dir_safe(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
 @dataclass(frozen=True)
 class AgentInstallContract:
     name: str
@@ -60,11 +70,19 @@ class AgentInstallContract:
     default_skip_reason: dict[str, str] | None = None
     explicit_warning: dict[str, str] | None = None
     create_root_on_explicit: bool = False
+    alt_root_parts: tuple[tuple[str, ...], ...] = ()
 
     def root(self) -> Path:
         if self.env_var and (override := os.environ.get(self.env_var)):
             return Path(override).expanduser()
-        return home().joinpath(*self.root_parts)
+        primary = home().joinpath(*self.root_parts)
+        if _is_dir_safe(primary):
+            return primary
+        for alt in self.alt_root_parts:
+            candidate = home().joinpath(*alt)
+            if _is_dir_safe(candidate):
+                return candidate
+        return primary
 
     def destination(self) -> Path:
         return self.root() / "skills" / "browser-fetch-router" / "SKILL.md"
@@ -82,6 +100,7 @@ _AGENT_CONTRACTS = (
         default_skip_reason=KIMI_DEFAULT_SKIP_REASON,
         explicit_warning=KIMI_INHERITANCE_WARNING,
         create_root_on_explicit=True,
+        alt_root_parts=((".kimi-code",),),
     ),
     AgentInstallContract(
         "opencode",
@@ -116,7 +135,7 @@ def destination_for(agent: str, *, adapter_path: str | None = None) -> Path:
         # pre-existing is-directory check stays so the directory case
         # surfaces a more actionable error than the basename mismatch.
         path = Path(adapter_path).expanduser()
-        if path.exists() and path.is_dir():
+        if _is_dir_safe(path):
             raise ValueError(
                 f"--adapter-path must be a file path, not a directory: {path}"
             )
@@ -283,16 +302,24 @@ def install_agent(
     try:
         if not adapter_path and contract.create_root_on_explicit:
             dest.parent.parent.mkdir(parents=True, exist_ok=True)
-        if not adapter_path and not dest.parent.parent.exists():
-            return envelope(
-                command="install-agent",
-                status="tool_setup_failed",
-                error={
-                    "code": "agent_adapter_path_unverified",
-                    "message": f"Default adapter directory {dest.parent.parent} not found. Provide --adapter-path if your agent uses a different location.",
-                },
-            )
-        if dest.exists() and not force:
+        if not adapter_path:
+            try:
+                dest.parent.parent.stat()
+            except FileNotFoundError:
+                return envelope(
+                    command="install-agent",
+                    status="tool_setup_failed",
+                    error={
+                        "code": "agent_adapter_path_unverified",
+                        "message": f"Default adapter directory {dest.parent.parent} not found. Provide --adapter-path if your agent uses a different location.",
+                    },
+                )
+        try:
+            dest.stat()
+            dest_exists = True
+        except FileNotFoundError:
+            dest_exists = False
+        if dest_exists and not force:
             return envelope(
                 command="install-agent",
                 status="tool_setup_failed",
@@ -310,6 +337,15 @@ def install_agent(
         # static guard locks the invariant in).
         atomic_write_bytes(dest, adapter_text(agent).encode("utf-8"), mode=0o644)
     except OSError as exc:
+        if is_storage_permission_oserror(exc, dest):
+            return envelope(
+                command="install-agent",
+                status="tool_setup_failed",
+                error=storage_permission_error_payload(
+                    to_storage_permission_error(exc, dest)
+                ),
+                artifacts=[{"path": str(dest)}],
+            )
         return envelope(
             command="install-agent",
             status="tool_setup_failed",
