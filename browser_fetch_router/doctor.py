@@ -11,7 +11,17 @@ from pathlib import Path
 from typing import Any
 
 from browser_fetch_router.env_allowlist import provider_credential_state
-from browser_fetch_router.paths import cache_dir, config_dir, ensure_all_dirs, state_dir
+from browser_fetch_router.install_agent import AGENTS, INSTALL_CONTRACTS
+from browser_fetch_router.paths import (
+    StoragePermissionError,
+    cache_dir,
+    config_dir,
+    ensure_all_dirs,
+    is_storage_permission_oserror,
+    state_dir,
+    storage_permission_error_payload,
+    to_storage_permission_error,
+)
 from browser_fetch_router.schema import envelope, schema_payload
 
 SAFE_GLOBAL_ENV_KEYS = {
@@ -50,11 +60,90 @@ def _provider_evidence() -> dict[str, dict[str, object]]:
     }
 
 
+def _agent_adapter_evidence() -> dict[str, dict[str, object]]:
+    adapters: dict[str, dict[str, object]] = {}
+    for agent in AGENTS:
+        contract = INSTALL_CONTRACTS[agent]
+        root = contract.root()
+        dest = root / "skills" / "browser-fetch-router" / "SKILL.md"
+        root_exists = False
+        adapter_exists = False
+        permission_denied = False
+        try:
+            root_exists = stat.S_ISDIR(root.stat().st_mode)
+        except FileNotFoundError:
+            root_exists = False
+        except OSError as exc:
+            if is_storage_permission_oserror(exc, root):
+                permission_denied = True
+        try:
+            adapter_exists = stat.S_ISREG(dest.stat().st_mode)
+        except FileNotFoundError:
+            adapter_exists = False
+        except OSError as exc:
+            if is_storage_permission_oserror(exc, dest):
+                permission_denied = True
+        entry: dict[str, object] = {
+            "root": str(root),
+            "root_exists": root_exists,
+            "adapter_path": str(dest),
+            "adapter_installed": adapter_exists,
+        }
+        if permission_denied:
+            entry["permission_denied"] = True
+        adapters[agent] = entry
+    return adapters
+
+
 def _too_permissive(path: Path) -> bool:
-    if not path.exists():
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except FileNotFoundError:
         return False
-    mode = stat.S_IMODE(path.stat().st_mode)
+    except OSError as exc:
+        if is_storage_permission_oserror(exc, path):
+            raise to_storage_permission_error(exc, path) from exc
+        raise
     return bool(mode & 0o077)
+
+
+def _scan_cache_permissions(root: Path) -> list[str]:
+    cache_warn: list[str] = []
+    try:
+        root_stat = root.stat()
+    except FileNotFoundError:
+        return cache_warn
+    except OSError as exc:
+        if is_storage_permission_oserror(exc, root):
+            raise to_storage_permission_error(exc, root) from exc
+        raise
+    if not stat.S_ISDIR(root_stat.st_mode):
+        return cache_warn
+    try:
+        for dirpath, _dirnames, filenames in os.walk(root, onerror=_raise_walk_error):
+            for name in filenames:
+                entry = Path(dirpath) / name
+                try:
+                    st = entry.stat()
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    if is_storage_permission_oserror(exc, entry):
+                        raise to_storage_permission_error(exc, entry) from exc
+                    raise
+                if stat.S_ISREG(st.st_mode) and (stat.S_IMODE(st.st_mode) & 0o033):
+                    cache_warn.append(str(entry))
+    except StoragePermissionError:
+        raise
+    except OSError as exc:
+        if is_storage_permission_oserror(exc, root):
+            raise to_storage_permission_error(exc, root) from exc
+        raise
+    return cache_warn
+
+
+def _raise_walk_error(exc: OSError) -> None:
+    raise exc
 
 
 def _candidate_identity() -> dict[str, str]:
@@ -72,14 +161,29 @@ def run_doctor(
     global_install: bool = False,
     global_shim: str | None = None,
 ) -> dict[str, object]:
-    paths = ensure_all_dirs()
-    checked = [
-        state_dir(),
-        config_dir(),
-        state_dir() / "audit.jsonl",
-        config_dir() / "approvals.json",
-    ]
-    bad = [str(path) for path in checked if _too_permissive(path)]
+    try:
+        paths = ensure_all_dirs()
+        checked = [
+            state_dir(),
+            config_dir(),
+            state_dir() / "audit.jsonl",
+            config_dir() / "approvals.json",
+        ]
+        bad = [str(path) for path in checked if _too_permissive(path)]
+        cache_warn = _scan_cache_permissions(cache_dir())
+    except StoragePermissionError as exc:
+        return envelope(
+            command="doctor",
+            status="tool_setup_failed",
+            error=storage_permission_error_payload(
+                exc,
+                remediation=(
+                    "Re-run outside the restricted sandbox (e.g., request escalated "
+                    "permissions) or grant write access to the router config/state/cache directories."
+                ),
+            ),
+            evidence={"installation": _candidate_identity()},
+        )
     if bad:
         return envelope(
             command="doctor",
@@ -87,15 +191,11 @@ def run_doctor(
             error={"code": "insecure_permissions", "paths": bad},
             evidence={"paths": paths},
         )
-    cache_warn: list[str] = []
-    if cache_dir().exists():
-        for entry in cache_dir().rglob("*"):
-            if entry.is_file() and (stat.S_IMODE(entry.stat().st_mode) & 0o033):
-                cache_warn.append(str(entry))
     evidence: dict[str, Any] = {
         "paths": paths,
         "providers": _provider_evidence(),
         "installation": _candidate_identity(),
+        "agent_adapters": _agent_adapter_evidence(),
     }
     if global_install:
         global_result = verify_global_install(global_shim=global_shim)

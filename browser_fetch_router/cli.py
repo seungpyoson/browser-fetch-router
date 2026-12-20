@@ -40,6 +40,7 @@ def _emit(
     Outcome buckets:
 
     - SafetyError → `unsafe_url_blocked` envelope, exit 4.
+    - StoragePermissionError → `tool_setup_failed` envelope, exit 3.
     - KeyboardInterrupt / SystemExit → `interrupted` envelope, exit 130.
       Audit fires BEFORE the process exits so the forensic record of "user
       cancelled mid-action" is durable; an attacker SIGINT-ing immediately
@@ -57,6 +58,10 @@ def _emit(
     # import to either doesn't introduce a circular dependency.
     from browser_fetch_router.approvals import InvalidScope
     from browser_fetch_router.lifecycle import InvalidSessionId
+    from browser_fetch_router.paths import (
+        StoragePermissionError,
+        storage_permission_error_payload,
+    )
 
     interrupted = False
     output_url = sanitize_audit_input(url) if isinstance(url, str) else url
@@ -129,6 +134,13 @@ def _emit(
             },
         )
         interrupted = True
+    except StoragePermissionError as exc:
+        payload = envelope(
+            command=command,
+            status="tool_setup_failed",
+            url=output_url,
+            error=storage_permission_error_payload(exc),
+        )
     except Exception as exc:
         payload = envelope(
             command=command,
@@ -383,9 +395,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--provider",
         choices=["browserbase", "cloud"],
         help=(
-            "cloud=live with BROWSER_USE_API_KEY and the caller's BFR_SESSION_ID; "
-            "browserbase=live with BROWSERBASE_API_KEY, the caller's "
-            "BFR_SESSION_ID and optional BROWSERBASE_PROJECT_ID"
+            "cloud=live with BROWSER_USE_API_KEY, --allow-hosted-browser and the "
+            "caller's BFR_SESSION_ID; browserbase=live with BROWSERBASE_API_KEY, "
+            "--allow-hosted-browser and the caller's BFR_SESSION_ID, with "
+            "optional BROWSERBASE_PROJECT_ID"
         ),
     )
     browser.add_argument("--allow-hosted-browser", action="store_true")

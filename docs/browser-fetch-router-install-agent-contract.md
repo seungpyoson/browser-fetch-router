@@ -11,7 +11,7 @@ audit, and lifecycle logic stay in `browser-fetch-router`.
 | Claude | Yes | Yes | `~/.claude` | none | Claude Code personal skills use `~/.claude/skills/<name>/SKILL.md`. | Project-local installs use `--adapter-path` when needed. |
 | Codex | Yes | Yes | `~/.codex` | `CODEX_HOME` | OpenAI skill installer uses `$CODEX_HOME/skills/<name>` and defaults to `~/.codex/skills`. | Override root must contain `skills/`. |
 | Gemini | Yes | Yes | `~/.gemini` | `GEMINI_HOME` | Gemini CLI skills tooling loads skills from `.gemini/skills`. | Override root must contain `skills/`. |
-| Kimi | Yes | No | `~/.kimi` | `KIMI_HOME` | Kimi brand skill priority checks `~/.kimi/skills`, then Claude and Codex skill roots. | Explicit installs warn that writing Kimi's brand root can change inheritance. |
+| Kimi | Yes | No | `~/.kimi` (falls back to `~/.kimi-code` when present) | `KIMI_HOME` | Kimi brand skill priority checks `~/.kimi/skills` (or `~/.kimi-code/skills` on Kimi Code installations), then Claude and Codex skill roots. | Explicit installs warn that writing Kimi's brand root can change inheritance. |
 | OpenCode | Yes | Yes | `~/.config/opencode` | `OPENCODE_HOME` | OpenCode global skills live under `~/.config/opencode/skills`. | Override root must contain `skills/`. |
 | Pi | Yes | Yes | `~/.pi/agent` | `PI_HOME` | Pi global skills live under `~/.pi/agent/skills`. | Pi migration: older guessed `.config/pi` paths are not default targets. |
 
