@@ -636,11 +636,14 @@ class CostLedger:
             cur = conn.execute("DELETE FROM costs WHERE audit_id = ?", (str(handle),))
             conn.execute("COMMIT")
             if cur.rowcount > 0:
-                self._mirror({
-                    "event": "release",
-                    "audit_id": str(handle),
-                    "ts": datetime.now(UTC).isoformat(),
-                })
+                self._mirror(
+                    {
+                        "event": "release",
+                        "audit_id": str(handle),
+                        "ts": datetime.now(UTC).isoformat(),
+                    },
+                    lock_timeout_seconds=MIRROR_LOCK_TIMEOUT_SECONDS,
+                )
                 return True
             return False
 
@@ -655,12 +658,15 @@ class CostLedger:
             )
             conn.execute("COMMIT")
             if cur.rowcount > 0:
-                self._mirror({
-                    "event": "settle",
-                    "audit_id": str(handle),
-                    "amount_usd": amount,
-                    "ts": datetime.now(UTC).isoformat(),
-                })
+                self._mirror(
+                    {
+                        "event": "settle",
+                        "audit_id": str(handle),
+                        "amount_usd": amount,
+                        "ts": datetime.now(UTC).isoformat(),
+                    },
+                    lock_timeout_seconds=MIRROR_LOCK_TIMEOUT_SECONDS,
+                )
                 return True
             return False
 
@@ -683,12 +689,15 @@ class CostLedger:
                 (session_id, reason, datetime.now(UTC).isoformat()),
             )
             conn.execute("COMMIT")
-        self._mirror({
-            "event": "paid_disabled",
-            "session_id": session_id,
-            "reason": reason,
-            "ts": datetime.now(UTC).isoformat(),
-        })
+        self._mirror(
+            {
+                "event": "paid_disabled",
+                "session_id": session_id,
+                "reason": reason,
+                "ts": datetime.now(UTC).isoformat(),
+            },
+            lock_timeout_seconds=MIRROR_LOCK_TIMEOUT_SECONDS,
+        )
 
     def is_paid_disabled(self, session_id: str) -> bool:
         with _connect(self.path) as conn:
@@ -719,8 +728,10 @@ class CostLedger:
         # every other cost.db writer behind it. The open itself never
         # blocks: `append_durable_line` refuses a FIFO or any other
         # non-regular file at once (OSError, rolled back). `release`,
-        # `settle` and `disable_session` mirror after COMMIT, hold no
-        # cost.db lock, and may wait for the flock as long as it takes.
+        # `settle` and `disable_session` mirror after COMMIT (holding no
+        # cost.db lock) and also pass MIRROR_LOCK_TIMEOUT_SECONDS so a stuck
+        # cost.jsonl writer fails closed with AppendLockTimeout instead of
+        # hanging post-dispatch calls indefinitely.
         line = (json.dumps(event, sort_keys=True) + "\n").encode("utf-8")
         append_durable_line(
             self.mirror_path,
